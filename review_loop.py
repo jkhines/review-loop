@@ -294,9 +294,14 @@ async def run_cursor_agent(prompt: str, model: str, workdir: str, read_only: boo
 
 _NONE_RE = re.compile(r"^(?:none\.?|n/a)$", re.IGNORECASE)
 _LIST_PREFIX_RE = re.compile(r"^(?:[-*+]|\d+[.)]) ")
-# Fallback: matches lines like "3 Major issues", "**1 Critical issue found:**", "2 major issues validated".
+# Fallback patterns for when the LLM ignores #### header instructions.
+# Pattern A: "3 Major issues", "**1 Critical issue found:**", "2 major validated".
 _ISSUE_COUNT_RE = re.compile(
-    r"(?:^|\*\*)\s*(\d+)\s+(?:critical|major)\s+issue", re.IGNORECASE | re.MULTILINE
+    r"(?:^|\*\*)\s*(\d+)\s+(?:critical|major)\b", re.IGNORECASE | re.MULTILINE
+)
+# Pattern B: "Major (2 validated):", "**Critical (1 found):**".
+_KEYWORD_COUNT_RE = re.compile(
+    r"(?:critical|major)\s*\(\s*(\d+)\s+", re.IGNORECASE
 )
 
 
@@ -323,12 +328,13 @@ def has_critical_or_major_issues(report_text: str) -> bool:
             if stripped and not _NONE_RE.match(stripped):
                 return True
 
-    # Fallback: if the LLM did not use #### headers, scan for "N Critical/Major issue" patterns.
+    # Fallback: if the LLM did not use #### headers, scan for count patterns in any format.
     if not found_header:
-        for match in _ISSUE_COUNT_RE.finditer(report_text):
-            count = int(match.group(1))
-            if count > 0:
-                return True
+        for pattern in (_ISSUE_COUNT_RE, _KEYWORD_COUNT_RE):
+            for match in pattern.finditer(report_text):
+                count = int(match.group(1))
+                if count > 0:
+                    return True
 
     return False
 
