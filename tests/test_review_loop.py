@@ -24,6 +24,7 @@ from review_loop import (
     _extract_resolved_summary,
     _get_empty_tree_sha,
     _clean_llm_scratch_files,
+    BUNDLED_REVIEW_PROMPT,
     MAX_ITERATIONS,
     REVIEWER_MODELS,
     REVIEW_DIR_NAME,
@@ -728,17 +729,47 @@ class TestShouldContinue:
 # --- load_code_review_rule ---
 
 
+class TestBundledPromptExists:
+    def test_bundled_prompt_file_exists(self):
+        assert BUNDLED_REVIEW_PROMPT.exists(), f"Bundled prompt not found at {BUNDLED_REVIEW_PROMPT}"
+
+    def test_bundled_prompt_is_not_empty(self):
+        content = BUNDLED_REVIEW_PROMPT.read_text().strip()
+        assert len(content) > 100, "Bundled prompt appears too short"
+
+    def test_bundled_prompt_contains_required_sections(self):
+        content = BUNDLED_REVIEW_PROMPT.read_text()
+        assert "#### Critical" in content
+        assert "#### Major" in content
+        assert "#### Minor" in content
+        assert "#### Enhancement" in content
+
+
 class TestLoadCodeReviewRule:
-    def test_reads_file_when_exists(self, tmp_path):
-        rule_file = tmp_path / "code-review.md"
-        rule_file.write_text("---\ncommand: /code-review\n---\nReview the code.\n")
-        with patch("review_loop.CODE_REVIEW_RULE", rule_file):
+    def test_prefers_bundled_prompt(self, tmp_path):
+        bundled = tmp_path / "bundled.md"
+        bundled.write_text("Bundled review prompt.\n")
+        cursor_rule = tmp_path / "cursor-rule.md"
+        cursor_rule.write_text("Cursor command rule.\n")
+        with patch("review_loop.BUNDLED_REVIEW_PROMPT", bundled), \
+             patch("review_loop.CODE_REVIEW_RULE", cursor_rule):
+            result = load_code_review_rule()
+            assert "Bundled review prompt" in result
+
+    def test_falls_back_to_cursor_rule(self, tmp_path):
+        missing_bundled = tmp_path / "nonexistent_bundled.md"
+        cursor_rule = tmp_path / "code-review.md"
+        cursor_rule.write_text("---\ncommand: /code-review\n---\nReview the code.\n")
+        with patch("review_loop.BUNDLED_REVIEW_PROMPT", missing_bundled), \
+             patch("review_loop.CODE_REVIEW_RULE", cursor_rule):
             result = load_code_review_rule()
             assert "Review the code." in result
 
-    def test_returns_empty_when_missing(self, tmp_path):
-        rule_file = tmp_path / "nonexistent.md"
-        with patch("review_loop.CODE_REVIEW_RULE", rule_file):
+    def test_returns_empty_when_both_missing(self, tmp_path):
+        missing_bundled = tmp_path / "nonexistent_bundled.md"
+        missing_rule = tmp_path / "nonexistent.md"
+        with patch("review_loop.BUNDLED_REVIEW_PROMPT", missing_bundled), \
+             patch("review_loop.CODE_REVIEW_RULE", missing_rule):
             result = load_code_review_rule()
             assert result == ""
 

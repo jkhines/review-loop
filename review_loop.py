@@ -27,6 +27,7 @@ from langgraph.graph import StateGraph, START, END
 MAX_ITERATIONS = 15
 REVIEW_DIR_NAME = ".code-review"
 FINAL_VALIDATION_PREFIX = "final_validation"
+BUNDLED_REVIEW_PROMPT = Path(__file__).parent / "prompts" / "code-review.md"
 CODE_REVIEW_RULE = Path.home() / ".cursor/commands/code-review.md"
 AGENT_TIMEOUT = 3600
 
@@ -80,6 +81,8 @@ def _clean_llm_scratch_files(workdir: str) -> None:
 
 
 def load_code_review_rule() -> str:
+    if BUNDLED_REVIEW_PROMPT.exists():
+        return BUNDLED_REVIEW_PROMPT.read_text().strip()
     if CODE_REVIEW_RULE.exists():
         return CODE_REVIEW_RULE.read_text().strip()
     return ""
