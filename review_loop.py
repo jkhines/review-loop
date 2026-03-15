@@ -295,9 +295,9 @@ async def run_cursor_agent(prompt: str, model: str, workdir: str, read_only: boo
 _NONE_RE = re.compile(r"^(?:none\.?|n/a)$", re.IGNORECASE)
 _LIST_PREFIX_RE = re.compile(r"^(?:[-*+]|\d+[.)]) ")
 # Fallback patterns for when the LLM ignores #### header instructions.
-# Pattern A: "3 Major issues", "**1 Critical issue found:**", "2 major validated".
+# Pattern A: "3 Major issues", "**1 Critical issue found:**", "2 validated Major issues".
 _ISSUE_COUNT_RE = re.compile(
-    r"(?:^|\*\*)\s*(\d+)\s+(?:critical|major)\b", re.IGNORECASE | re.MULTILINE
+    r"(?:^|\*\*)\s*(\d+)\s+(?:\w+\s+)?(?:critical|major)\b", re.IGNORECASE | re.MULTILINE
 )
 # Pattern B: "Major (2 validated):", "**Critical (1 found):**".
 _KEYWORD_COUNT_RE = re.compile(
@@ -464,6 +464,28 @@ Your tasks:
 {combined_input}"""
 
     result = await run_cursor_agent(prompt, model=COMBINER_MODEL, workdir=workdir, read_only=True)
+
+    # Reformat if the combiner ignored the #### header instructions.
+    if not re.search(r"^####\s+", result, flags=re.MULTILINE):
+        reformat_prompt = f"""Reformat the following code review report into EXACTLY this Markdown structure.
+Preserve all content and judgments. Output ONLY the reformatted Markdown, nothing else.
+
+#### Critical (validated)
+
+#### Major (validated)
+
+#### Minor (consolidated)
+
+#### Enhancement (consolidated)
+
+#### Dismissed (issues you rejected and why)
+
+If a section has no items, write "None" on the line after the header.
+
+--- RAW REPORT ---
+{result}"""
+        result = await run_cursor_agent(reformat_prompt, model=COMBINER_MODEL, workdir=workdir, read_only=True)
+
     output_path = review_dir / output_filename
     output_path.write_text(result)
 

@@ -590,6 +590,10 @@ class TestHasCriticalOrMajorIssues:
         report = "**2 Major validated:**\n1. Bug A\n2. Bug B\n"
         assert has_critical_or_major_issues(report) is True
 
+    def test_fallback_detects_count_with_adjective_before_keyword(self):
+        report = "**2 validated Major issues:**\n1. Bug A\n2. Bug B\n"
+        assert has_critical_or_major_issues(report) is True
+
 
 # --- _extract_resolved_summary ---
 
@@ -835,9 +839,13 @@ class TestCombinerResolvedIssues:
         }
         captured_prompt = None
 
+        call_count = 0
+
         async def mock_agent(prompt, model, workdir, read_only=False):
-            nonlocal captured_prompt
-            captured_prompt = prompt
+            nonlocal captured_prompt, call_count
+            call_count += 1
+            if call_count == 1:
+                captured_prompt = prompt
             return "#### Critical (validated)\nNone\n\n#### Major (validated)\nNone\n"
 
         with patch("review_loop.run_cursor_agent", side_effect=mock_agent):
@@ -870,16 +878,95 @@ class TestCombinerResolvedIssues:
             "base_branch": "main",
         }
         captured_prompt = None
+        call_count = 0
 
         async def mock_agent(prompt, model, workdir, read_only=False):
-            nonlocal captured_prompt
-            captured_prompt = prompt
+            nonlocal captured_prompt, call_count
+            call_count += 1
+            if call_count == 1:
+                captured_prompt = prompt
             return "#### Critical (validated)\nNone\n\n#### Major (validated)\nNone\n"
 
         with patch("review_loop.run_cursor_agent", side_effect=mock_agent):
             await run_combiner(state)
             assert captured_prompt is not None
             assert "PREVIOUSLY RESOLVED" not in captured_prompt
+
+    @pytest.mark.asyncio
+    async def test_reformatter_normalizes_nonstandard_output(self, tmp_path):
+        """The reformatter should be called after the combiner to normalize headers."""
+        review_dir = tmp_path / REVIEW_DIR_NAME
+        review_dir.mkdir()
+        files = []
+        for _, filename in REVIEWER_MODELS:
+            p = review_dir / f"iter0_{filename}"
+            p.write_text("#### Critical\nNone\n\n#### Major\n- Bug\n")
+            files.append(str(p))
+        state: ReviewState = {
+            "iteration": 0,
+            "review_passes_completed": 0,
+            "review_files": files,
+            "combined_report": "",
+            "has_critical_or_major": False,
+            "ran_final_validation": False,
+            "resolved_issues": [],
+            "workdir": str(tmp_path),
+            "diff_scope": DiffScope.UNSTAGED,
+            "branch": "",
+            "base_branch": "main",
+        }
+        calls = []
+
+        async def mock_agent(prompt, model, workdir, read_only=False):
+            calls.append(prompt)
+            if len(calls) == 1:
+                # Combiner returns non-standard format.
+                return "**1 Major validated:**\n1. Bug\n"
+            # Reformatter returns normalized format.
+            return "#### Critical (validated)\nNone\n\n#### Major (validated)\n- Bug\n"
+
+        with patch("review_loop.run_cursor_agent", side_effect=mock_agent):
+            result = await run_combiner(state)
+            assert len(calls) == 2
+            assert "Reformat" in calls[1]
+            assert result["has_critical_or_major"] is True
+            # The written file should contain the reformatted output.
+            written = (review_dir / "iter0_combined.md").read_text()
+            assert "#### Major (validated)" in written
+
+    @pytest.mark.asyncio
+    async def test_reformatter_not_called_when_headers_present(self, tmp_path):
+        """When the combiner already uses correct #### headers, skip the reformatter."""
+        review_dir = tmp_path / REVIEW_DIR_NAME
+        review_dir.mkdir()
+        files = []
+        for _, filename in REVIEWER_MODELS:
+            p = review_dir / f"iter0_{filename}"
+            p.write_text("#### Critical\nNone\n\n#### Major\nNone\n")
+            files.append(str(p))
+        state: ReviewState = {
+            "iteration": 0,
+            "review_passes_completed": 0,
+            "review_files": files,
+            "combined_report": "",
+            "has_critical_or_major": False,
+            "ran_final_validation": False,
+            "resolved_issues": [],
+            "workdir": str(tmp_path),
+            "diff_scope": DiffScope.UNSTAGED,
+            "branch": "",
+            "base_branch": "main",
+        }
+        call_count = 0
+
+        async def mock_agent(prompt, model, workdir, read_only=False):
+            nonlocal call_count
+            call_count += 1
+            return "#### Critical (validated)\nNone\n\n#### Major (validated)\nNone\n"
+
+        with patch("review_loop.run_cursor_agent", side_effect=mock_agent):
+            await run_combiner(state)
+            assert call_count == 1
 
 
 # --- run_review_loop ---
