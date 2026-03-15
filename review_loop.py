@@ -27,6 +27,7 @@ from langgraph.graph import StateGraph, START, END
 MAX_ITERATIONS = 15
 REVIEW_DIR_NAME = ".code-review"
 FINAL_VALIDATION_PREFIX = "final_validation"
+EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 CODE_REVIEW_RULE = Path.home() / ".cursor/commands/code-review.md"
 AGENT_TIMEOUT = 3600
 
@@ -112,16 +113,7 @@ def get_diff(workdir: str, scope: DiffScope, branch: str = "", base_branch: str 
             elif iteration > 0 and not has_head:
                 # No commits yet but implementer may have made unstaged fixes.
                 # Diff the empty tree against the working tree so everything is visible.
-                hash_result = subprocess.run(
-                    ["git", "hash-object", "-t", "tree", "/dev/null"],
-                    cwd=workdir, capture_output=True, text=True,
-                )
-                if hash_result.returncode != 0:
-                    raise RuntimeError(
-                        f"git hash-object failed (exit {hash_result.returncode}): {hash_result.stderr.strip()}"
-                    )
-                empty_tree = hash_result.stdout.strip()
-                cmd = ["git", "diff", empty_tree]
+                cmd = ["git", "diff", EMPTY_TREE_SHA]
             else:
                 # First iteration: diff index against empty tree.
                 cmd = ["git", "diff", "--cached"]
@@ -165,12 +157,18 @@ def get_diff(workdir: str, scope: DiffScope, branch: str = "", base_branch: str 
             merge_base = merge_base_result.stdout.strip()
             if iteration > 0:
                 # Diff merge-base against working tree so unstaged implementer fixes are visible.
-                # Warn if there are unstaged changes outside the original branch diff.
                 branch_files_result = subprocess.run(
                     ["git", "diff", "--name-only", merge_base, resolved_branch],
                     cwd=workdir, capture_output=True, text=True,
                 )
                 branch_files = set(branch_files_result.stdout.strip().splitlines()) if branch_files_result.returncode == 0 else set()
+                # Include untracked files created by the implementer so new artifacts are visible to reviewers.
+                untracked_result = subprocess.run(
+                    ["git", "ls-files", "-z", "--others", "--exclude-standard"],
+                    cwd=workdir, capture_output=True, text=True,
+                )
+                untracked_files = {f for f in untracked_result.stdout.split("\0") if f and not f.endswith("/")}
+                branch_files = branch_files | untracked_files
                 wt_files_result = subprocess.run(
                     ["git", "diff", "--name-only", merge_base],
                     cwd=workdir, capture_output=True, text=True,
@@ -183,7 +181,7 @@ def get_diff(workdir: str, scope: DiffScope, branch: str = "", base_branch: str 
                         f"and will be excluded from the review: {', '.join(sorted(extra_files))}",
                         file=sys.stderr,
                     )
-                # Restrict diff to original branch files so the implementer cannot edit unrelated files.
+                # Restrict diff to branch files + implementer-created files.
                 if branch_files:
                     cmd = ["git", "diff", merge_base, "--"] + sorted(branch_files)
                 else:
@@ -192,16 +190,7 @@ def get_diff(workdir: str, scope: DiffScope, branch: str = "", base_branch: str 
                 cmd = ["git", "diff", merge_base, resolved_branch]
         case DiffScope.FULL:
             # Diff empty tree against working tree to review everything (committed + staged + unstaged).
-            hash_result = subprocess.run(
-                ["git", "hash-object", "-t", "tree", "/dev/null"],
-                cwd=workdir, capture_output=True, text=True,
-            )
-            if hash_result.returncode != 0:
-                raise RuntimeError(
-                    f"git hash-object failed (exit {hash_result.returncode}): {hash_result.stderr.strip()}"
-                )
-            empty_tree = hash_result.stdout.strip()
-            cmd = ["git", "diff", empty_tree]
+            cmd = ["git", "diff", EMPTY_TREE_SHA]
 
     # Record intent-to-add for untracked files so they appear in git diff, then reset afterward.
     # For unstaged scope this runs on all iterations (including 0) so untracked files are reviewed.
@@ -212,7 +201,7 @@ def get_diff(workdir: str, scope: DiffScope, branch: str = "", base_branch: str 
             ["git", "ls-files", "-z", "--others", "--exclude-standard"],
             cwd=workdir, capture_output=True, text=True,
         )
-        intent_to_add_files = [f for f in ls_new.stdout.split("\0") if f]
+        intent_to_add_files = [f for f in ls_new.stdout.split("\0") if f and not f.endswith("/")]
         for f in intent_to_add_files:
             add_result = subprocess.run(["git", "add", "-N", "--", f], cwd=workdir, capture_output=True, text=True)
             if add_result.returncode != 0:
@@ -467,8 +456,10 @@ Your tasks:
 
     # Reformat if the combiner ignored the #### header instructions.
     if not re.search(r"^####\s+", result, flags=re.MULTILINE):
-        reformat_prompt = f"""Reformat the following code review report into EXACTLY this Markdown structure.
-Preserve all content and judgments. Output ONLY the reformatted Markdown, nothing else.
+        reformat_prompt = f"""Reformat the code review report below into the EXACT Markdown structure shown.
+Do NOT summarize, explain, or describe what you are doing.
+Do NOT write to any file.
+Your entire response must be ONLY the reformatted Markdown text, starting with #### Critical (validated).
 
 #### Critical (validated)
 
@@ -481,10 +472,18 @@ Preserve all content and judgments. Output ONLY the reformatted Markdown, nothin
 #### Dismissed (issues you rejected and why)
 
 If a section has no items, write "None" on the line after the header.
+Preserve all content, judgments, and details from the original report.
 
 --- RAW REPORT ---
 {result}"""
         result = await run_cursor_agent(reformat_prompt, model=COMBINER_MODEL, workdir=workdir, read_only=True)
+
+    if not re.search(r"^####\s+", result, flags=re.MULTILINE):
+        print(
+            "WARNING: Combined report still lacks #### headers after reformatting. "
+            "Severity detection may be unreliable for this iteration.",
+            file=sys.stderr,
+        )
 
     output_path = review_dir / output_filename
     output_path.write_text(result)
