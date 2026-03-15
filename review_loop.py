@@ -27,7 +27,6 @@ from langgraph.graph import StateGraph, START, END
 MAX_ITERATIONS = 15
 REVIEW_DIR_NAME = ".code-review"
 FINAL_VALIDATION_PREFIX = "final_validation"
-EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 CODE_REVIEW_RULE = Path.home() / ".cursor/commands/code-review.md"
 AGENT_TIMEOUT = 3600
 
@@ -98,6 +97,25 @@ def _resolve_branch_ref(name: str, workdir: str, head_branch: str = "") -> str:
     raise RuntimeError(f"Neither '{remote_ref}' nor '{name}' exists as a valid git ref")
 
 
+_empty_tree_cache: dict[str, str] = {}
+
+
+def _get_empty_tree_sha(workdir: str) -> str:
+    """Compute the empty tree hash for the repo. Works with both SHA-1 and SHA-256 object formats."""
+    resolved = str(Path(workdir).resolve())
+    if resolved in _empty_tree_cache:
+        return _empty_tree_cache[resolved]
+    result = subprocess.run(
+        ["git", "hash-object", "-t", "tree", "--stdin"],
+        cwd=workdir, capture_output=True, text=True, input="",
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"git hash-object failed (exit {result.returncode}): {result.stderr.strip()}")
+    sha = result.stdout.strip()
+    _empty_tree_cache[resolved] = sha
+    return sha
+
+
 def get_diff(workdir: str, scope: DiffScope, branch: str = "", base_branch: str = "main", iteration: int = 0) -> str:
     match scope:
         case DiffScope.UNSTAGED:
@@ -113,7 +131,7 @@ def get_diff(workdir: str, scope: DiffScope, branch: str = "", base_branch: str 
             elif iteration > 0 and not has_head:
                 # No commits yet but implementer may have made unstaged fixes.
                 # Diff the empty tree against the working tree so everything is visible.
-                cmd = ["git", "diff", EMPTY_TREE_SHA]
+                cmd = ["git", "diff", _get_empty_tree_sha(workdir)]
             else:
                 # First iteration: diff index against empty tree.
                 cmd = ["git", "diff", "--cached"]
@@ -190,7 +208,7 @@ def get_diff(workdir: str, scope: DiffScope, branch: str = "", base_branch: str 
                 cmd = ["git", "diff", merge_base, resolved_branch]
         case DiffScope.FULL:
             # Diff empty tree against working tree to review everything (committed + staged + unstaged).
-            cmd = ["git", "diff", EMPTY_TREE_SHA]
+            cmd = ["git", "diff", _get_empty_tree_sha(workdir)]
 
     # Record intent-to-add for untracked files so they appear in git diff, then reset afterward.
     # For unstaged scope this runs on all iterations (including 0) so untracked files are reviewed.

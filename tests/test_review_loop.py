@@ -22,11 +22,11 @@ from review_loop import (
     should_continue,
     after_implementer,
     _extract_resolved_summary,
+    _get_empty_tree_sha,
     MAX_ITERATIONS,
     REVIEWER_MODELS,
     REVIEW_DIR_NAME,
     FINAL_VALIDATION_PREFIX,
-    EMPTY_TREE_SHA,
 )
 
 
@@ -220,11 +220,13 @@ class TestGetDiff:
         ls_new_result = MagicMock(returncode=0, stdout="")
         diff_result = MagicMock(returncode=0)
         diff_result.stdout = "diff --git a/bar.py\n+initial staged and fixes\n"
-        with patch("subprocess.run", side_effect=[head_check, ls_new_result, diff_result]) as mock_run:
+        empty_tree = "abc123emptytree"
+        with patch("review_loop._get_empty_tree_sha", return_value=empty_tree), \
+             patch("subprocess.run", side_effect=[head_check, ls_new_result, diff_result]) as mock_run:
             result = get_diff("/tmp/repo", DiffScope.STAGED, iteration=1)
             assert result == "diff --git a/bar.py\n+initial staged and fixes"
             mock_run.assert_any_call(
-                ["git", "diff", EMPTY_TREE_SHA],
+                ["git", "diff", empty_tree],
                 cwd="/tmp/repo", capture_output=True, text=True,
             )
 
@@ -475,31 +477,37 @@ class TestGetDiff:
             assert result == "diff --git a/bar.py\n+staged line"
 
     def test_full_diffs_empty_tree_against_working_tree(self):
+        empty_tree = "abc123emptytree"
         diff_result = MagicMock(returncode=0)
         diff_result.stdout = "diff --git a/foo.py\n+entire file\n"
-        with patch("subprocess.run", side_effect=[diff_result]) as mock_run:
+        with patch("review_loop._get_empty_tree_sha", return_value=empty_tree), \
+             patch("subprocess.run", side_effect=[diff_result]) as mock_run:
             result = get_diff("/tmp/repo", DiffScope.FULL)
             mock_run.assert_any_call(
-                ["git", "diff", EMPTY_TREE_SHA],
+                ["git", "diff", empty_tree],
                 cwd="/tmp/repo", capture_output=True, text=True,
             )
             assert result == "diff --git a/foo.py\n+entire file"
 
     def test_full_on_later_iterations_still_diffs_working_tree(self):
+        empty_tree = "abc123emptytree"
         ls_new_result = MagicMock(returncode=0, stdout="")
         diff_result = MagicMock(returncode=0)
         diff_result.stdout = "diff --git a/foo.py\n+entire file with fixes\n"
-        with patch("subprocess.run", side_effect=[ls_new_result, diff_result]) as mock_run:
+        with patch("review_loop._get_empty_tree_sha", return_value=empty_tree), \
+             patch("subprocess.run", side_effect=[ls_new_result, diff_result]) as mock_run:
             result = get_diff("/tmp/repo", DiffScope.FULL, iteration=1)
             mock_run.assert_any_call(
-                ["git", "diff", EMPTY_TREE_SHA],
+                ["git", "diff", empty_tree],
                 cwd="/tmp/repo", capture_output=True, text=True,
             )
             assert result == "diff --git a/foo.py\n+entire file with fixes"
 
     def test_full_empty_repo_raises(self):
+        empty_tree = "abc123emptytree"
         diff_result = MagicMock(returncode=0, stdout="")
-        with patch("subprocess.run", side_effect=[diff_result]):
+        with patch("review_loop._get_empty_tree_sha", return_value=empty_tree), \
+             patch("subprocess.run", side_effect=[diff_result]):
             with pytest.raises(ValueError, match="No committed files found"):
                 get_diff("/tmp/repo", DiffScope.FULL)
 
