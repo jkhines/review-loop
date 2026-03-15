@@ -803,7 +803,7 @@ class TestGraphStructure:
 
 class TestConstants:
     def test_max_iterations(self):
-        assert MAX_ITERATIONS == 15
+        assert MAX_ITERATIONS == 8
 
     def test_review_dir_name(self):
         assert REVIEW_DIR_NAME == ".code-review"

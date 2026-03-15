@@ -24,12 +24,12 @@ from langgraph.graph import StateGraph, START, END
 
 # --- Constants ---
 
-MAX_ITERATIONS = 15
+MAX_ITERATIONS = 8
 REVIEW_DIR_NAME = ".code-review"
 FINAL_VALIDATION_PREFIX = "final_validation"
 BUNDLED_REVIEW_PROMPT = Path(__file__).parent / "prompts" / "code-review.md"
 CODE_REVIEW_RULE = Path.home() / ".cursor/commands/code-review.md"
-AGENT_TIMEOUT = 3600
+AGENT_TIMEOUT = 1800
 
 REVIEWER_MODELS = [
     ("gpt-5.3-codex", "review_gpt5_codex.md"),
