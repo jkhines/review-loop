@@ -93,6 +93,12 @@ review-loop .
 review-loop . staged
 ```
 
+**Review the entire committed codebase:**
+
+```bash
+review-loop . full
+```
+
 **Review a feature branch against main:**
 
 ```bash
@@ -110,7 +116,7 @@ review-loop . branch feature/auth develop
 | Position | Name        | Default      | Description                              |
 |----------|-------------|--------------|------------------------------------------|
 | 1        | workdir     | `.`          | Path to the git repository               |
-| 2        | scope       | `unstaged`   | `unstaged`, `staged`, or `branch`        |
+| 2        | scope       | `unstaged`   | `unstaged`, `staged`, `full`, or `branch` |
 | 3        | branch      | (empty)      | Branch name (required when scope=branch) |
 | 4        | base_branch | `main`       | Base branch for comparison               |
 

@@ -28,7 +28,7 @@ MAX_ITERATIONS = 15
 REVIEW_DIR_NAME = ".code-review"
 FINAL_VALIDATION_PREFIX = "final_validation"
 CODE_REVIEW_RULE = Path.home() / ".cursor/commands/code-review.md"
-AGENT_TIMEOUT = 300
+AGENT_TIMEOUT = 3600
 
 REVIEWER_MODELS = [
     ("gpt-5.3-codex", "review_gpt5_codex.md"),
@@ -50,6 +50,7 @@ class DiffScope(str, Enum):
     UNSTAGED = "unstaged"
     STAGED = "staged"
     BRANCH = "branch"
+    FULL = "full"
 
 
 class ReviewState(TypedDict):
@@ -71,6 +72,27 @@ def load_code_review_rule() -> str:
     if CODE_REVIEW_RULE.exists():
         return CODE_REVIEW_RULE.read_text().strip()
     return ""
+
+
+def _resolve_branch_ref(name: str, workdir: str, head_branch: str = "") -> str:
+    """Resolve a branch name to a git ref, preferring local when HEAD is on it."""
+    remote_ref = f"origin/{name}"
+    local_exists = subprocess.run(
+        ["git", "rev-parse", "--verify", name],
+        cwd=workdir, capture_output=True,
+    ).returncode == 0
+    remote_exists = subprocess.run(
+        ["git", "rev-parse", "--verify", remote_ref],
+        cwd=workdir, capture_output=True,
+    ).returncode == 0
+    # Prefer local ref when HEAD is on this branch so unpushed commits are included.
+    if head_branch == name and local_exists:
+        return name
+    if remote_exists:
+        return remote_ref
+    if local_exists:
+        return name
+    raise RuntimeError(f"Neither '{remote_ref}' nor '{name}' exists as a valid git ref")
 
 
 def get_diff(workdir: str, scope: DiffScope, branch: str = "", base_branch: str = "main", iteration: int = 0) -> str:
@@ -139,11 +161,11 @@ def get_diff(workdir: str, scope: DiffScope, branch: str = "", base_branch: str 
                     f"The diff is based on local refs which may be stale -- consider running `git fetch`.",
                     file=sys.stderr,
                 )
-            # Use remote-tracking refs so the diff reflects the latest pushed state.
-            remote_base = f"origin/{base_branch}"
-            remote_branch = f"origin/{branch}"
+            head_branch_name = head_ref.stdout.strip() if head_ref.returncode == 0 else ""
+            resolved_base = _resolve_branch_ref(base_branch, workdir, head_branch=head_branch_name)
+            resolved_branch = _resolve_branch_ref(branch, workdir, head_branch=head_branch_name)
             merge_base_result = subprocess.run(
-                ["git", "merge-base", remote_base, remote_branch],
+                ["git", "merge-base", resolved_base, resolved_branch],
                 cwd=workdir, capture_output=True, text=True,
             )
             if merge_base_result.returncode != 0:
@@ -156,7 +178,14 @@ def get_diff(workdir: str, scope: DiffScope, branch: str = "", base_branch: str 
                 # Diff merge-base against working tree so unstaged implementer fixes are visible.
                 cmd = ["git", "diff", merge_base]
             else:
-                cmd = ["git", "diff", merge_base, remote_branch]
+                cmd = ["git", "diff", merge_base, resolved_branch]
+        case DiffScope.FULL:
+            # Diff empty tree against working tree to review everything (committed + staged + unstaged).
+            empty_tree = subprocess.run(
+                ["git", "hash-object", "-t", "tree", "/dev/null"],
+                cwd=workdir, capture_output=True, text=True,
+            ).stdout.strip()
+            cmd = ["git", "diff", empty_tree]
 
     # Record intent-to-add for untracked files so they appear in git diff, then reset afterward.
     intent_to_add_files: list[str] = []
@@ -188,7 +217,9 @@ def get_diff(workdir: str, scope: DiffScope, branch: str = "", base_branch: str 
             case DiffScope.STAGED:
                 hint = "No staged changes found. Stage files with `git add` first."
             case DiffScope.BRANCH:
-                hint = f"No diff between origin/{base_branch} and origin/{branch}. Verify both branches exist and have diverged."
+                hint = f"No diff between {base_branch} and {branch}. Verify both branches exist and have diverged."
+            case DiffScope.FULL:
+                hint = "No committed files found. Commit files first, or use `staged` scope."
         raise ValueError(hint)
 
     return diff
@@ -491,31 +522,9 @@ async def run_final_validation(state: ReviewState) -> dict:
     )
 
 
-async def finalize_early(state: ReviewState) -> dict:
-    """Rename current iteration's review files to final_validation_* instead of running a new pass."""
-    iteration = state["iteration"]
-    workdir = state["workdir"]
-    review_dir = Path(workdir) / REVIEW_DIR_NAME
-    prefix = FINAL_VALIDATION_PREFIX
-    iter_prefix = f"iter{iteration}_"
-
-    for _, filename in REVIEWER_MODELS:
-        src = review_dir / f"{iter_prefix}{filename}"
-        dst = review_dir / f"{prefix}_{filename}"
-        if src.exists():
-            src.rename(dst)
-
-    combined_src = review_dir / f"{iter_prefix}combined.md"
-    combined_dst = review_dir / f"{prefix}_combined.md"
-    if combined_src.exists():
-        combined_src.rename(combined_dst)
-
-    return {"review_passes_completed": state["review_passes_completed"]}
-
-
 def should_implement(state: ReviewState) -> str:
     if not state["has_critical_or_major"]:
-        return "finalize_early"
+        return "final_validation"
     return "implement"
 
 
@@ -540,7 +549,6 @@ def build_graph() -> StateGraph:
     builder.add_node("reviewers", run_reviewers)
     builder.add_node("combiner", run_combiner)
     builder.add_node("implementer", run_implementer)
-    builder.add_node("finalize_early", finalize_early)
     builder.add_node("final_validation", run_final_validation)
 
     builder.add_edge(START, "reviewers")
@@ -550,7 +558,7 @@ def build_graph() -> StateGraph:
         should_implement,
         {
             "implement": "implementer",
-            "finalize_early": "finalize_early",
+            "final_validation": "final_validation",
         }
     )
     builder.add_conditional_edges(
@@ -561,7 +569,6 @@ def build_graph() -> StateGraph:
             "final_validation": "final_validation",
         }
     )
-    builder.add_edge("finalize_early", END)
     builder.add_edge("final_validation", END)
 
     return builder.compile(checkpointer=MemorySaver())
@@ -575,19 +582,20 @@ async def run_review_loop(
     diff_scope: str = "unstaged",
     branch: str = "",
     base_branch: str = "main",
+    clean: bool = True,
 ) -> None:
     graph = build_graph()
     resolved = str(Path(workdir).resolve())
     path_hash = hashlib.sha256(resolved.encode()).hexdigest()[:12]
     config = {"configurable": {"thread_id": f"review-{path_hash}"}}
 
-    # Clear stale artifacts from previous runs.
     review_dir = Path(resolved) / REVIEW_DIR_NAME
-    if review_dir.is_dir():
-        shutil.rmtree(review_dir)
-    elif review_dir.exists():
-        review_dir.unlink()
-    review_dir.mkdir()
+    if clean:
+        if review_dir.is_dir():
+            shutil.rmtree(review_dir)
+        elif review_dir.exists():
+            review_dir.unlink()
+    review_dir.mkdir(exist_ok=True)
 
     final_state = await graph.ainvoke(
         {
@@ -628,13 +636,14 @@ def main():
     parser.add_argument("scope", nargs="?", default="unstaged", choices=valid_scopes, help="Diff scope (default: unstaged)")
     parser.add_argument("branch", nargs="?", default="", help="Branch name (required when scope=branch)")
     parser.add_argument("base_branch", nargs="?", default="main", help="Base branch for comparison (default: main)")
+    parser.add_argument("--no-clean", action="store_true", help="Preserve .code-review/ artifacts from previous runs")
     args = parser.parse_args()
 
     if args.scope == DiffScope.BRANCH and not args.branch:
         parser.error("branch name is required when scope is 'branch'")
 
     try:
-        asyncio.run(run_review_loop(args.workdir, args.scope, args.branch, args.base_branch))
+        asyncio.run(run_review_loop(args.workdir, args.scope, args.branch, args.base_branch, clean=not args.no_clean))
     except (ValueError, RuntimeError, CursorAgentError) as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
