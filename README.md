@@ -23,7 +23,14 @@ START
 [combiner]        Claude Opus 4.6 validates Critical/Major issues,
   |               dismisses false positives, writes iterN_combined.md
   |
-  |-- clean -----------------------> [final_validation]
+  |-- clean, iter < 15 -----------> [finalize_early]
+  |                                  renames iterN files to
+  |                                  final_validation_* (no new review)
+  |                                         |
+  |                                         v
+  |                                        END
+  |
+  |-- clean, iter == 15 ---------> [final_validation]
   |                                         |
   |-- Critical/Major found --> [implementer]|
   |                                |        |
@@ -41,13 +48,15 @@ START
   |                                                END
 ```
 
-The loop runs up to 15 review-implement cycles (MAX_ITERATIONS). After
-all implementer passes are exhausted, or as soon as a review pass finds
-no Critical/Major issues, a final validation review is run. This
-produces `final_validation_combined.md` so you always get a clean
-assessment of the final state. Each cycle produces a full set of review
-artifacts in `.code-review/` so you can trace what happened at every
-step.
+The loop runs up to 15 review-implement cycles (MAX_ITERATIONS). If a
+review pass finds no Critical/Major issues before the cap is reached,
+the clean review is promoted as the final result (renamed to
+`final_validation_combined.md`) without running a separate validation
+pass. If the cap is reached with issues still open, a dedicated final
+validation review is run (three fresh reviewers + combiner). In both
+cases the final assessment is written to `final_validation_combined.md`.
+Each cycle produces a full set of review artifacts in `.code-review/`
+so you can trace what happened at every step.
 
 
 ## Prerequisites
@@ -153,7 +162,7 @@ Constants at the top of `review_loop.py`:
 | Constant           | Default                                      | Purpose                                    |
 |--------------------|----------------------------------------------|--------------------------------------------|
 | `MAX_ITERATIONS`   | `15`                                         | Number of implementer passes before final validation |
-| `AGENT_TIMEOUT`    | `300`                                        | Seconds before killing a cursor-agent call |
+| `AGENT_TIMEOUT`    | `3600`                                       | Seconds before killing a cursor-agent call |
 | `REVIEWER_MODELS`  | GPT 5.3 Codex, Gemini 3.1 Pro, Claude Sonnet 4.6 | Models used for concurrent review    |
 | `COMBINER_MODEL`   | `opus-4.6`                                   | Model that validates and consolidates      |
 | `IMPLEMENTER_MODEL`| `opus-4.6`                                   | Model that applies fixes                   |
@@ -166,7 +175,7 @@ Each entry is a `(model_string, output_filename)` tuple. Run
 
 ## Known issues
 
-- **cursor-agent can hang in `--print` mode.** The 300-second timeout
+- **cursor-agent can hang in `--print` mode.** The 3600-second timeout
   handles this by killing the process. If you see frequent timeouts,
   check your network connectivity and Cursor CLI version.
 - **Rules from `~/.cursor/commands/` may not load automatically** in

@@ -57,8 +57,10 @@ class ReviewState(TypedDict):
     iteration: int
     review_passes_completed: int
     review_files: Annotated[list[str], operator.add]
+    resolved_issues: Annotated[list[str], operator.add]
     combined_report: str
     has_critical_or_major: bool
+    ran_final_validation: bool
     workdir: str
     diff_scope: DiffScope
     branch: str
@@ -122,10 +124,15 @@ def get_diff(workdir: str, scope: DiffScope, branch: str = "", base_branch: str 
             elif iteration > 0 and not has_head:
                 # No commits yet but implementer may have made unstaged fixes.
                 # Diff the empty tree against the working tree so everything is visible.
-                empty_tree = subprocess.run(
+                hash_result = subprocess.run(
                     ["git", "hash-object", "-t", "tree", "/dev/null"],
                     cwd=workdir, capture_output=True, text=True,
-                ).stdout.strip()
+                )
+                if hash_result.returncode != 0:
+                    raise RuntimeError(
+                        f"git hash-object failed (exit {hash_result.returncode}): {hash_result.stderr.strip()}"
+                    )
+                empty_tree = hash_result.stdout.strip()
                 cmd = ["git", "diff", empty_tree]
             else:
                 # First iteration: diff index against empty tree.
@@ -150,16 +157,10 @@ def get_diff(workdir: str, scope: DiffScope, branch: str = "", base_branch: str 
                 cwd=workdir, capture_output=True, text=True,
             )
             if head_ref.returncode == 0 and head_ref.stdout.strip() != branch:
-                if iteration > 0:
-                    # Working-tree diff would include changes from the wrong branch.
-                    raise RuntimeError(
-                        f"HEAD is on '{head_ref.stdout.strip()}', not '{branch}'. "
-                        f"Cannot diff the working tree for a branch that is not checked out."
-                    )
-                print(
-                    f"WARNING: HEAD is on '{head_ref.stdout.strip()}', not '{branch}'. "
-                    f"The diff is based on local refs which may be stale -- consider running `git fetch`.",
-                    file=sys.stderr,
+                raise RuntimeError(
+                    f"HEAD is on '{head_ref.stdout.strip()}', not '{branch}'. "
+                    f"Checkout '{branch}' before running with scope=branch, "
+                    f"otherwise the implementer cannot apply fixes to the correct branch."
                 )
             head_branch_name = head_ref.stdout.strip() if head_ref.returncode == 0 else ""
             resolved_base = _resolve_branch_ref(base_branch, workdir, head_branch=head_branch_name)
@@ -176,15 +177,38 @@ def get_diff(workdir: str, scope: DiffScope, branch: str = "", base_branch: str 
             merge_base = merge_base_result.stdout.strip()
             if iteration > 0:
                 # Diff merge-base against working tree so unstaged implementer fixes are visible.
+                # Warn if there are unstaged changes outside the original branch diff.
+                branch_files_result = subprocess.run(
+                    ["git", "diff", "--name-only", merge_base, resolved_branch],
+                    cwd=workdir, capture_output=True, text=True,
+                )
+                branch_files = set(branch_files_result.stdout.strip().splitlines()) if branch_files_result.returncode == 0 else set()
+                wt_files_result = subprocess.run(
+                    ["git", "diff", "--name-only", merge_base],
+                    cwd=workdir, capture_output=True, text=True,
+                )
+                wt_files = set(wt_files_result.stdout.strip().splitlines()) if wt_files_result.returncode == 0 else set()
+                extra_files = wt_files - branch_files
+                if extra_files:
+                    print(
+                        f"WARNING: {len(extra_files)} file(s) in the working tree are outside the original branch diff "
+                        f"and will be included in the review: {', '.join(sorted(extra_files))}",
+                        file=sys.stderr,
+                    )
                 cmd = ["git", "diff", merge_base]
             else:
                 cmd = ["git", "diff", merge_base, resolved_branch]
         case DiffScope.FULL:
             # Diff empty tree against working tree to review everything (committed + staged + unstaged).
-            empty_tree = subprocess.run(
+            hash_result = subprocess.run(
                 ["git", "hash-object", "-t", "tree", "/dev/null"],
                 cwd=workdir, capture_output=True, text=True,
-            ).stdout.strip()
+            )
+            if hash_result.returncode != 0:
+                raise RuntimeError(
+                    f"git hash-object failed (exit {hash_result.returncode}): {hash_result.stderr.strip()}"
+                )
+            empty_tree = hash_result.stdout.strip()
             cmd = ["git", "diff", empty_tree]
 
     # Record intent-to-add for untracked files so they appear in git diff, then reset afterward.
@@ -196,7 +220,11 @@ def get_diff(workdir: str, scope: DiffScope, branch: str = "", base_branch: str 
         )
         intent_to_add_files = [f for f in ls_new.stdout.split("\0") if f]
         for f in intent_to_add_files:
-            subprocess.run(["git", "add", "-N", "--", f], cwd=workdir, capture_output=True)
+            add_result = subprocess.run(["git", "add", "-N", "--", f], cwd=workdir, capture_output=True, text=True)
+            if add_result.returncode != 0:
+                raise RuntimeError(
+                    f"git add -N failed for '{f}' (exit {add_result.returncode}): {add_result.stderr.strip()}"
+                )
 
     try:
         result = subprocess.run(cmd, cwd=workdir, capture_output=True, text=True)
@@ -205,7 +233,13 @@ def get_diff(workdir: str, scope: DiffScope, branch: str = "", base_branch: str 
         diff = result.stdout.strip()
     finally:
         for f in intent_to_add_files:
-            subprocess.run(["git", "reset", "--", f], cwd=workdir, capture_output=True)
+            reset_result = subprocess.run(["git", "reset", "--", f], cwd=workdir, capture_output=True, text=True)
+            if reset_result.returncode != 0:
+                print(
+                    f"WARNING: git reset failed for '{f}' (exit {reset_result.returncode}): "
+                    f"{reset_result.stderr.strip()}. Index may contain stale intent-to-add entries.",
+                    file=sys.stderr,
+                )
 
     if not diff:
         # On later iterations an empty diff means the implementer resolved everything.
@@ -225,12 +259,15 @@ def get_diff(workdir: str, scope: DiffScope, branch: str = "", base_branch: str 
     return diff
 
 
-async def run_cursor_agent(prompt: str, model: str, workdir: str) -> str:
+async def run_cursor_agent(prompt: str, model: str, workdir: str, read_only: bool = False) -> str:
+    args = ["cursor-agent", "--print", "--output-format", "text", "--model", model]
+    if read_only:
+        args.extend(["--mode", "ask"])
+    else:
+        args.append("--force")
     try:
         proc = await asyncio.create_subprocess_exec(
-            "cursor-agent", "--print", "--force",
-            "--output-format", "text",
-            "--model", model,
+            *args,
             cwd=workdir,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
@@ -298,6 +335,31 @@ def has_critical_or_major_issues(report_text: str) -> bool:
     return False
 
 
+def _extract_resolved_summary(report_text: str, iteration: int) -> str:
+    """Extract Critical/Major issue text from a combined report for the resolved_issues log."""
+    sections = re.split(r"^####\s+", report_text, flags=re.MULTILINE)
+    issue_lines: list[str] = []
+    for section in sections:
+        lines = section.strip().splitlines()
+        if not lines:
+            continue
+        header = re.sub(r"\s*\(validated\)\s*$", "", lines[0].strip(), flags=re.IGNORECASE)
+        header = re.sub(r"[*_`]", "", header).lower()
+        if header not in ("critical", "major"):
+            continue
+        for line in lines[1:]:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            stripped_clean = _LIST_PREFIX_RE.sub("", stripped).strip()
+            stripped_clean = re.sub(r"[*_`]", "", stripped_clean).strip()
+            if stripped_clean and not _NONE_RE.match(stripped_clean):
+                issue_lines.append(stripped)
+    if not issue_lines:
+        return ""
+    return f"Iteration {iteration} resolved:\n" + "\n".join(issue_lines)
+
+
 # --- Nodes ---
 
 
@@ -331,7 +393,7 @@ If a section has no items, write "None" under it. Be specific and actionable.
 {diff}"""
         output_path = review_dir / f"{file_prefix}{filename}"
         try:
-            result = await run_cursor_agent(prompt, model=model, workdir=workdir)
+            result = await run_cursor_agent(prompt, model=model, workdir=workdir, read_only=True)
         except CursorAgentError as exc:
             print(f"WARNING: Reviewer {model} failed ({context_label}): {exc}", file=sys.stderr)
             return None
@@ -350,6 +412,7 @@ async def _combine_reviews(
     output_filename: str,
     context_label: str,
     review_passes_completed: int,
+    resolved_issues: list[str] | None = None,
 ) -> dict:
     """Read review files, call the combiner model, and return state updates."""
     review_texts = []
@@ -362,6 +425,18 @@ async def _combine_reviews(
         review_texts.append(f"### Review from {p.name}\n{content}")
 
     combined_input = "\n\n---\n\n".join(review_texts)
+
+    resolved_section = ""
+    if resolved_issues:
+        resolved_text = "\n\n".join(resolved_issues)
+        resolved_section = f"""
+5. The following issues were raised and fixed in prior iterations. Do NOT re-raise them or suggest
+   reverting the fix unless the fix itself introduced a new, distinct bug. If a reviewer raises an
+   issue that was already resolved, dismiss it with a reference to the prior resolution.
+
+--- PREVIOUSLY RESOLVED ISSUES ---
+{resolved_text}
+"""
 
     prompt = f"""You are a senior engineer consolidating three independent code reviews{' for a ' + context_label + ' pass' if context_label else ''}.
 
@@ -383,11 +458,11 @@ Your tasks:
 3. Under Critical and Major, only include issues you have validated as real.
    If there are none, write "None" on the line immediately after the header.
 4. Do NOT use any other heading format. Every section MUST start with #### followed by the exact text shown above.
-
+{resolved_section}
 --- REVIEWS ---
 {combined_input}"""
 
-    result = await run_cursor_agent(prompt, model=COMBINER_MODEL, workdir=workdir)
+    result = await run_cursor_agent(prompt, model=COMBINER_MODEL, workdir=workdir, read_only=True)
     output_path = review_dir / output_filename
     output_path.write_text(result)
 
@@ -457,6 +532,7 @@ async def run_combiner(state: ReviewState) -> dict:
         output_filename=f"iter{iteration}_combined.md",
         context_label=f"iteration {iteration}",
         review_passes_completed=state["review_passes_completed"],
+        resolved_issues=state.get("resolved_issues", []),
     )
 
 
@@ -465,13 +541,19 @@ async def run_implementer(state: ReviewState) -> dict:
     iteration = state["iteration"]
     report = state["combined_report"]
 
-    diff = get_diff(
-        workdir=workdir,
-        scope=DiffScope(state["diff_scope"]),
-        branch=state.get("branch", ""),
-        base_branch=state.get("base_branch", "main"),
-        iteration=iteration,
-    )
+    try:
+        diff = get_diff(
+            workdir=workdir,
+            scope=DiffScope(state["diff_scope"]),
+            branch=state.get("branch", ""),
+            base_branch=state.get("base_branch", "main"),
+            iteration=iteration,
+        )
+    except (ValueError, RuntimeError) as exc:
+        raise RuntimeError(f"Implementer failed to obtain diff at iteration {iteration}: {exc}") from exc
+
+    if not diff:
+        return {"iteration": iteration + 1}
 
     prompt = f"""You are implementing fixes recommended by a code review.
 
@@ -487,8 +569,12 @@ Do not commit or stage changes -- leave them as unstaged working tree modificati
 
     await run_cursor_agent(prompt, model=IMPLEMENTER_MODEL, workdir=workdir)
 
+    # Record what was fixed so the combiner can avoid re-raising resolved issues.
+    summary = _extract_resolved_summary(report, iteration)
+    resolved = [summary] if summary else []
+
     # Increment iteration counter for the next loop.
-    return {"iteration": iteration + 1}
+    return {"iteration": iteration + 1, "resolved_issues": resolved}
 
 
 async def run_final_validation(state: ReviewState) -> dict:
@@ -518,6 +604,7 @@ async def run_final_validation(state: ReviewState) -> dict:
         return {
             "combined_report": clean_report,
             "has_critical_or_major": False,
+            "ran_final_validation": True,
             "review_passes_completed": state["review_passes_completed"] + 1,
         }
 
@@ -533,7 +620,7 @@ async def run_final_validation(state: ReviewState) -> dict:
     if not paths:
         raise RuntimeError("All reviewers failed during final validation. Cannot produce validation report.")
 
-    return await _combine_reviews(
+    result = await _combine_reviews(
         review_paths=paths,
         workdir=workdir,
         review_dir=review_dir,
@@ -541,10 +628,12 @@ async def run_final_validation(state: ReviewState) -> dict:
         context_label="final validation",
         review_passes_completed=state["review_passes_completed"],
     )
+    result["ran_final_validation"] = True
+    return result
 
 
 async def finalize_early(state: ReviewState) -> dict:
-    """Rename current iteration's review files to final_validation_* instead of running a new pass."""
+    """Copy current iteration's review files to final_validation_* instead of running a new pass."""
     iteration = state["iteration"]
     workdir = state["workdir"]
     review_dir = Path(workdir) / REVIEW_DIR_NAME
@@ -555,14 +644,14 @@ async def finalize_early(state: ReviewState) -> dict:
         src = review_dir / f"{iter_prefix}{filename}"
         dst = review_dir / f"{prefix}_{filename}"
         if src.exists():
-            src.rename(dst)
+            shutil.copy2(src, dst)
 
     combined_src = review_dir / f"{iter_prefix}combined.md"
     combined_dst = review_dir / f"{prefix}_combined.md"
     if combined_src.exists():
-        combined_src.rename(combined_dst)
+        shutil.copy2(combined_src, combined_dst)
 
-    return {"review_passes_completed": state["review_passes_completed"]}
+    return {"review_passes_completed": state["review_passes_completed"], "ran_final_validation": False}
 
 
 def should_implement(state: ReviewState) -> str:
@@ -650,8 +739,10 @@ async def run_review_loop(
             "iteration": 0,
             "review_passes_completed": 0,
             "review_files": [],
+            "resolved_issues": [],
             "combined_report": "",
             "has_critical_or_major": False,
+            "ran_final_validation": False,
             "workdir": str(Path(workdir).resolve()),
             "diff_scope": diff_scope,
             "branch": branch,
@@ -667,14 +758,24 @@ async def run_review_loop(
 
     print(f"\nReview loop complete. Review passes completed: {passes}")
     validation_report = review_dir / f"{FINAL_VALIDATION_PREFIX}_combined.md"
+    did_validate = final_state.get("ran_final_validation", False)
     if still_open:
-        print(f"WARNING: Critical/Major issues found during final validation.")
+        print("WARNING: Critical/Major issues found during final validation.")
         print(f"See: {validation_report}")
-    else:
+    elif did_validate:
         print("No Critical or Major issues remain after final validation.")
         print(f"See: {validation_report}")
+    else:
+        print("No Critical or Major issues found. Last clean review promoted as final result (no separate validation pass).")
+        print(f"See: {validation_report}")
     print(f"Review artifacts: {review_dir}/")
-    print("Run `git diff HEAD` to inspect all changes.")
+    scope = final_state.get("diff_scope", "unstaged")
+    if scope in ("unstaged", "branch"):
+        print("Run `git diff HEAD` to inspect all changes.")
+    elif scope == "staged":
+        print("Run `git diff` to inspect unstaged implementer changes, or `git diff HEAD` if HEAD exists.")
+    elif scope == "full":
+        print("Run `git diff` to inspect implementer changes.")
 
 
 def main():
