@@ -100,18 +100,6 @@ def _resolve_branch_ref(name: str, workdir: str, head_branch: str = "") -> str:
 def get_diff(workdir: str, scope: DiffScope, branch: str = "", base_branch: str = "main", iteration: int = 0) -> str:
     match scope:
         case DiffScope.UNSTAGED:
-            # Warn when untracked files exist, since git diff excludes them.
-            ls_result = subprocess.run(
-                ["git", "ls-files", "-z", "--others", "--exclude-standard"],
-                cwd=workdir, capture_output=True, text=True,
-            )
-            untracked = [f for f in ls_result.stdout.split("\0") if f]
-            if untracked:
-                print(
-                    f"WARNING: {len(untracked)} untracked file(s) will NOT be included in the review "
-                    f"(stage them with `git add` first): {', '.join(untracked)}",
-                    file=sys.stderr,
-                )
             cmd = ["git", "diff"]
         case DiffScope.STAGED:
             has_head = subprocess.run(
@@ -192,10 +180,14 @@ def get_diff(workdir: str, scope: DiffScope, branch: str = "", base_branch: str 
                 if extra_files:
                     print(
                         f"WARNING: {len(extra_files)} file(s) in the working tree are outside the original branch diff "
-                        f"and will be included in the review: {', '.join(sorted(extra_files))}",
+                        f"and will be excluded from the review: {', '.join(sorted(extra_files))}",
                         file=sys.stderr,
                     )
-                cmd = ["git", "diff", merge_base]
+                # Restrict diff to original branch files so the implementer cannot edit unrelated files.
+                if branch_files:
+                    cmd = ["git", "diff", merge_base, "--"] + sorted(branch_files)
+                else:
+                    cmd = ["git", "diff", merge_base]
             else:
                 cmd = ["git", "diff", merge_base, resolved_branch]
         case DiffScope.FULL:
@@ -212,8 +204,10 @@ def get_diff(workdir: str, scope: DiffScope, branch: str = "", base_branch: str 
             cmd = ["git", "diff", empty_tree]
 
     # Record intent-to-add for untracked files so they appear in git diff, then reset afterward.
+    # For unstaged scope this runs on all iterations (including 0) so untracked files are reviewed.
+    # For other scopes this only runs on iteration > 0 (to capture implementer-created files).
     intent_to_add_files: list[str] = []
-    if iteration > 0:
+    if scope == DiffScope.UNSTAGED or iteration > 0:
         ls_new = subprocess.run(
             ["git", "ls-files", "-z", "--others", "--exclude-standard"],
             cwd=workdir, capture_output=True, text=True,
@@ -291,7 +285,11 @@ async def run_cursor_agent(prompt: str, model: str, workdir: str, read_only: boo
     if proc.returncode != 0:
         err_detail = stderr.decode().strip() if stderr else "no stderr output"
         raise CursorAgentError(f"cursor-agent exited with code {proc.returncode}: {err_detail}")
-    return stdout.decode().strip()
+    output = stdout.decode().strip()
+    if not output:
+        err_detail = stderr.decode().strip() if stderr else "no stderr output"
+        raise CursorAgentError(f"cursor-agent produced empty output (exit 0): {err_detail}")
+    return output
 
 
 _NONE_RE = re.compile(r"^(?:none\.?|n/a)$", re.IGNORECASE)

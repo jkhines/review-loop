@@ -45,10 +45,10 @@ class TestDiffScope:
 
 class TestGetDiff:
     def test_unstaged_runs_git_diff(self):
-        ls_files_result = MagicMock(returncode=0, stdout="")
+        ls_new_result = MagicMock(returncode=0, stdout="")
         diff_result = MagicMock(returncode=0)
         diff_result.stdout = "diff --git a/foo.py\n+new line\n"
-        with patch("subprocess.run", side_effect=[ls_files_result, diff_result]) as mock_run:
+        with patch("subprocess.run", side_effect=[ls_new_result, diff_result]) as mock_run:
             result = get_diff("/tmp/repo", DiffScope.UNSTAGED)
             mock_run.assert_any_call(
                 ["git", "diff"],
@@ -119,26 +119,32 @@ class TestGetDiff:
         with pytest.raises(ValueError, match="branch.*must not be empty"):
             get_diff("/tmp/repo", DiffScope.BRANCH, branch="", base_branch="main")
 
-    def test_unstaged_warns_on_untracked_files(self):
-        ls_files_result = MagicMock(returncode=0, stdout="new_file.py\0another.py\0")
+    def test_unstaged_includes_untracked_files_via_intent_to_add(self):
+        ls_new_result = MagicMock(returncode=0, stdout="new_file.py\0another.py\0")
+        add_n_result1 = MagicMock(returncode=0)
+        add_n_result2 = MagicMock(returncode=0)
         diff_result = MagicMock(returncode=0, stdout="diff --git a/foo.py\n+changed\n")
-        with patch("subprocess.run", side_effect=[ls_files_result, diff_result]), \
-             patch("review_loop.print") as mock_print:
+        reset_result1 = MagicMock(returncode=0)
+        reset_result2 = MagicMock(returncode=0)
+        with patch("subprocess.run", side_effect=[ls_new_result, add_n_result1, add_n_result2, diff_result, reset_result1, reset_result2]) as mock_run:
             result = get_diff("/tmp/repo", DiffScope.UNSTAGED)
             assert result == "diff --git a/foo.py\n+changed"
-            mock_print.assert_called_once()
-            warning = mock_print.call_args[0][0]
-            assert "untracked" in warning.lower()
-            assert "new_file.py" in warning
-            assert "another.py" in warning
+            mock_run.assert_any_call(
+                ["git", "add", "-N", "--", "new_file.py"],
+                cwd="/tmp/repo", capture_output=True, text=True,
+            )
+            mock_run.assert_any_call(
+                ["git", "add", "-N", "--", "another.py"],
+                cwd="/tmp/repo", capture_output=True, text=True,
+            )
 
-    def test_unstaged_no_warning_when_no_untracked(self):
-        ls_files_result = MagicMock(returncode=0, stdout="")
+    def test_unstaged_no_intent_to_add_when_no_untracked(self):
+        ls_new_result = MagicMock(returncode=0, stdout="")
         diff_result = MagicMock(returncode=0, stdout="diff --git a/foo.py\n+changed\n")
-        with patch("subprocess.run", side_effect=[ls_files_result, diff_result]), \
-             patch("review_loop.print") as mock_print:
+        with patch("subprocess.run", side_effect=[ls_new_result, diff_result]) as mock_run:
             get_diff("/tmp/repo", DiffScope.UNSTAGED)
-            mock_print.assert_not_called()
+            for call in mock_run.call_args_list:
+                assert call[0][0][:3] != ["git", "add", "-N"]
 
     def test_branch_raises_when_head_differs_at_iteration_zero(self):
         fetch_result = MagicMock(returncode=0, stderr="")
@@ -164,16 +170,16 @@ class TestGetDiff:
             mock_print.assert_not_called()
 
     def test_nonzero_returncode_raises_runtime_error(self):
-        mock_result = MagicMock(returncode=128)
-        mock_result.stderr = "fatal: not a git repository"
-        with patch("subprocess.run", return_value=mock_result):
+        ls_new_result = MagicMock(returncode=0, stdout="")
+        diff_result = MagicMock(returncode=128, stderr="fatal: not a git repository", stdout="")
+        with patch("subprocess.run", side_effect=[ls_new_result, diff_result]):
             with pytest.raises(RuntimeError, match="git diff failed"):
                 get_diff("/tmp/repo", DiffScope.UNSTAGED)
 
     def test_empty_diff_raises_with_hint(self):
-        mock_result = MagicMock(returncode=0)
-        mock_result.stdout = ""
-        with patch("subprocess.run", return_value=mock_result):
+        ls_new_result = MagicMock(returncode=0, stdout="")
+        diff_result = MagicMock(returncode=0, stdout="")
+        with patch("subprocess.run", side_effect=[ls_new_result, diff_result]):
             with pytest.raises(ValueError, match="No unstaged changes found"):
                 get_diff("/tmp/repo", DiffScope.UNSTAGED)
 
@@ -234,18 +240,21 @@ class TestGetDiff:
         ls_new_result = MagicMock(returncode=0, stdout="")
         diff_result = MagicMock(returncode=0)
         diff_result.stdout = "diff --git a/baz.py\n+branch line and fix\n"
-        with patch("subprocess.run", side_effect=[fetch_result, rev_parse_result, resolve_base_local, resolve_base_remote, resolve_branch_local, resolve_branch_remote, merge_base_result, branch_files_result, wt_files_result, ls_new_result, diff_result]):
+        with patch("subprocess.run", side_effect=[fetch_result, rev_parse_result, resolve_base_local, resolve_base_remote, resolve_branch_local, resolve_branch_remote, merge_base_result, branch_files_result, wt_files_result, ls_new_result, diff_result]) as mock_run:
             result = get_diff("/tmp/repo", DiffScope.BRANCH, branch="feature", base_branch="main", iteration=2)
             assert result == "diff --git a/baz.py\n+branch line and fix"
+            mock_run.assert_any_call(
+                ["git", "diff", "def456", "--", "baz.py"],
+                cwd="/tmp/repo", capture_output=True, text=True,
+            )
 
     def test_unstaged_runs_git_add_intent_to_add_on_later_iterations(self):
-        ls_files_result = MagicMock(returncode=0, stdout="")
         ls_new_result = MagicMock(returncode=0, stdout="new_file.py\0")
         add_n_result = MagicMock(returncode=0)
         diff_result = MagicMock(returncode=0)
         diff_result.stdout = "diff --git a/foo.py\n+new line\n"
         reset_result = MagicMock(returncode=0)
-        with patch("subprocess.run", side_effect=[ls_files_result, ls_new_result, add_n_result, diff_result, reset_result]) as mock_run:
+        with patch("subprocess.run", side_effect=[ls_new_result, add_n_result, diff_result, reset_result]) as mock_run:
             result = get_diff("/tmp/repo", DiffScope.UNSTAGED, iteration=1)
             mock_run.assert_any_call(
                 ["git", "add", "-N", "--", "new_file.py"],
@@ -257,14 +266,18 @@ class TestGetDiff:
             )
             assert result == "diff --git a/foo.py\n+new line"
 
-    def test_unstaged_does_not_run_git_add_intent_to_add_on_iteration_zero(self):
-        ls_files_result = MagicMock(returncode=0, stdout="")
+    def test_unstaged_runs_git_add_intent_to_add_on_iteration_zero(self):
+        ls_new_result = MagicMock(returncode=0, stdout="new_file.py\0")
+        add_n_result = MagicMock(returncode=0)
         diff_result = MagicMock(returncode=0)
         diff_result.stdout = "diff --git a/foo.py\n+new line\n"
-        with patch("subprocess.run", side_effect=[ls_files_result, diff_result]) as mock_run:
+        reset_result = MagicMock(returncode=0)
+        with patch("subprocess.run", side_effect=[ls_new_result, add_n_result, diff_result, reset_result]) as mock_run:
             get_diff("/tmp/repo", DiffScope.UNSTAGED, iteration=0)
-            for call in mock_run.call_args_list:
-                assert call[0][0][:3] != ["git", "add", "-N"]
+            mock_run.assert_any_call(
+                ["git", "add", "-N", "--", "new_file.py"],
+                cwd="/tmp/repo", capture_output=True, text=True,
+            )
 
     def test_staged_runs_git_add_intent_to_add_on_later_iterations(self):
         head_check = MagicMock(returncode=0)
@@ -314,26 +327,32 @@ class TestGetDiff:
             )
             assert result == "diff --git a/baz.py\n+branch line and fix"
 
-    def test_unstaged_warns_on_untracked_files_with_spaces(self):
-        ls_files_result = MagicMock(returncode=0, stdout="file with spaces.py\0another file.py\0")
+    def test_unstaged_includes_untracked_files_with_spaces_via_intent_to_add(self):
+        ls_new_result = MagicMock(returncode=0, stdout="file with spaces.py\0another file.py\0")
+        add_n_result1 = MagicMock(returncode=0)
+        add_n_result2 = MagicMock(returncode=0)
         diff_result = MagicMock(returncode=0, stdout="diff --git a/foo.py\n+changed\n")
-        with patch("subprocess.run", side_effect=[ls_files_result, diff_result]), \
-             patch("review_loop.print") as mock_print:
+        reset_result1 = MagicMock(returncode=0)
+        reset_result2 = MagicMock(returncode=0)
+        with patch("subprocess.run", side_effect=[ls_new_result, add_n_result1, add_n_result2, diff_result, reset_result1, reset_result2]) as mock_run:
             result = get_diff("/tmp/repo", DiffScope.UNSTAGED)
             assert result == "diff --git a/foo.py\n+changed"
-            mock_print.assert_called_once()
-            warning = mock_print.call_args[0][0]
-            assert "file with spaces.py" in warning
-            assert "another file.py" in warning
+            mock_run.assert_any_call(
+                ["git", "add", "-N", "--", "file with spaces.py"],
+                cwd="/tmp/repo", capture_output=True, text=True,
+            )
+            mock_run.assert_any_call(
+                ["git", "add", "-N", "--", "another file.py"],
+                cwd="/tmp/repo", capture_output=True, text=True,
+            )
 
     def test_intent_to_add_handles_filenames_with_spaces(self):
-        ls_files_result = MagicMock(returncode=0, stdout="")
         ls_new_result = MagicMock(returncode=0, stdout="file with spaces.py\0")
         add_n_result = MagicMock(returncode=0)
         diff_result = MagicMock(returncode=0)
         diff_result.stdout = "diff --git a/foo.py\n+new line\n"
         reset_result = MagicMock(returncode=0)
-        with patch("subprocess.run", side_effect=[ls_files_result, ls_new_result, add_n_result, diff_result, reset_result]) as mock_run:
+        with patch("subprocess.run", side_effect=[ls_new_result, add_n_result, diff_result, reset_result]) as mock_run:
             result = get_diff("/tmp/repo", DiffScope.UNSTAGED, iteration=1)
             mock_run.assert_any_call(
                 ["git", "add", "-N", "--", "file with spaces.py"],
@@ -346,16 +365,16 @@ class TestGetDiff:
             assert result == "diff --git a/foo.py\n+new line"
 
     def test_empty_diff_returns_empty_string_on_later_iterations(self):
-        ls_files_result = MagicMock(returncode=0, stdout="")
         ls_new_result = MagicMock(returncode=0, stdout="")
         diff_result = MagicMock(returncode=0, stdout="")
-        with patch("subprocess.run", side_effect=[ls_files_result, ls_new_result, diff_result]):
+        with patch("subprocess.run", side_effect=[ls_new_result, diff_result]):
             result = get_diff("/tmp/repo", DiffScope.UNSTAGED, iteration=1)
             assert result == ""
 
     def test_empty_diff_still_raises_on_iteration_zero(self):
-        mock_result = MagicMock(returncode=0, stdout="")
-        with patch("subprocess.run", return_value=mock_result):
+        ls_new_result = MagicMock(returncode=0, stdout="")
+        diff_result = MagicMock(returncode=0, stdout="")
+        with patch("subprocess.run", side_effect=[ls_new_result, diff_result]):
             with pytest.raises(ValueError, match="No unstaged changes found"):
                 get_diff("/tmp/repo", DiffScope.UNSTAGED, iteration=0)
 
@@ -366,7 +385,7 @@ class TestGetDiff:
             with pytest.raises(RuntimeError, match="HEAD is on 'main', not 'feature'"):
                 get_diff("/tmp/repo", DiffScope.BRANCH, branch="feature", base_branch="main", iteration=1)
 
-    def test_branch_warns_on_unrelated_working_tree_changes_on_later_iterations(self):
+    def test_branch_excludes_unrelated_working_tree_changes_on_later_iterations(self):
         fetch_result = MagicMock(returncode=0, stderr="")
         rev_parse_result = MagicMock(returncode=0, stdout="feature\n")
         # _resolve_branch_ref("main", head_branch="feature"): local, then remote.
@@ -383,14 +402,19 @@ class TestGetDiff:
         ls_new_result = MagicMock(returncode=0, stdout="")
         diff_result = MagicMock(returncode=0)
         diff_result.stdout = "diff --git a/src/app.py\n+fix\n"
-        with patch("subprocess.run", side_effect=[fetch_result, rev_parse_result, resolve_base_local, resolve_base_remote, resolve_branch_local, resolve_branch_remote, merge_base_result, branch_files_result, wt_files_result, ls_new_result, diff_result]), \
+        with patch("subprocess.run", side_effect=[fetch_result, rev_parse_result, resolve_base_local, resolve_base_remote, resolve_branch_local, resolve_branch_remote, merge_base_result, branch_files_result, wt_files_result, ls_new_result, diff_result]) as mock_run, \
              patch("review_loop.print") as mock_print:
             result = get_diff("/tmp/repo", DiffScope.BRANCH, branch="feature", base_branch="main", iteration=1)
             assert result == "diff --git a/src/app.py\n+fix"
             mock_print.assert_called_once()
             warning = mock_print.call_args[0][0]
             assert "unrelated.txt" in warning
-            assert "outside the original branch diff" in warning
+            assert "excluded from the review" in warning
+            # Verify the diff command restricts to original branch files.
+            mock_run.assert_any_call(
+                ["git", "diff", "def456", "--", "src/app.py"],
+                cwd="/tmp/repo", capture_output=True, text=True,
+            )
 
     def test_staged_uses_cached_on_iteration_zero(self):
         head_check = MagicMock(returncode=0)
@@ -549,6 +573,22 @@ class TestHasCriticalOrMajorIssues:
     def test_fallback_no_headers_no_keywords_is_false(self):
         report = "Everything looks good. No problems found.\n"
         assert has_critical_or_major_issues(report) is False
+
+    def test_fallback_detects_major_parens_count(self):
+        report = "**Major (2 validated):**\n1. Bug A\n2. Bug B\n"
+        assert has_critical_or_major_issues(report) is True
+
+    def test_fallback_detects_critical_parens_count(self):
+        report = "**Critical (1 validated):**\n- SQL injection\n"
+        assert has_critical_or_major_issues(report) is True
+
+    def test_fallback_ignores_zero_in_parens(self):
+        report = "**Major (0 validated):**\nNone\n**Critical (0 validated):**\nNone\n"
+        assert has_critical_or_major_issues(report) is False
+
+    def test_fallback_detects_count_without_issue_word(self):
+        report = "**2 Major validated:**\n1. Bug A\n2. Bug B\n"
+        assert has_critical_or_major_issues(report) is True
 
 
 # --- _extract_resolved_summary ---
@@ -928,6 +968,24 @@ class TestRunCursorAgent:
     async def test_raises_when_cursor_agent_not_found(self):
         with patch("asyncio.create_subprocess_exec", side_effect=FileNotFoundError):
             with pytest.raises(CursorAgentError, match="cursor-agent not found"):
+                await run_cursor_agent("prompt", model="opus-4.6", workdir="/tmp")
+
+    @pytest.mark.asyncio
+    async def test_raises_when_cursor_agent_returns_empty_stdout(self):
+        mock_proc = AsyncMock()
+        mock_proc.communicate.return_value = (b"", b"some stderr")
+        mock_proc.returncode = 0
+        with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
+            with pytest.raises(CursorAgentError, match="cursor-agent produced empty output"):
+                await run_cursor_agent("prompt", model="opus-4.6", workdir="/tmp")
+
+    @pytest.mark.asyncio
+    async def test_raises_when_cursor_agent_returns_whitespace_only_stdout(self):
+        mock_proc = AsyncMock()
+        mock_proc.communicate.return_value = (b"   \n  ", b"")
+        mock_proc.returncode = 0
+        with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
+            with pytest.raises(CursorAgentError, match="cursor-agent produced empty output"):
                 await run_cursor_agent("prompt", model="opus-4.6", workdir="/tmp")
 
 
