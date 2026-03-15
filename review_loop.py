@@ -259,11 +259,16 @@ async def run_cursor_agent(prompt: str, model: str, workdir: str) -> str:
 
 _NONE_RE = re.compile(r"^(?:none\.?|n/a)$", re.IGNORECASE)
 _LIST_PREFIX_RE = re.compile(r"^(?:[-*+]|\d+[.)]) ")
+# Fallback: matches lines like "3 Major issues", "**1 Critical issue found:**", "2 major issues validated".
+_ISSUE_COUNT_RE = re.compile(
+    r"(?:^|\*\*)\s*(\d+)\s+(?:critical|major)\s+issue", re.IGNORECASE | re.MULTILINE
+)
 
 
 def has_critical_or_major_issues(report_text: str) -> bool:
-    # Splits on #### headers and checks Critical/Major sections for non-empty content.
+    # Primary detection: split on #### headers and check Critical/Major sections.
     sections = re.split(r"^####\s+", report_text, flags=re.MULTILINE)
+    found_header = False
     for section in sections:
         lines = section.strip().splitlines()
         if not lines:
@@ -272,6 +277,7 @@ def has_critical_or_major_issues(report_text: str) -> bool:
         header = re.sub(r"[*_`]", "", header).lower()
         if header not in ("critical", "major"):
             continue
+        found_header = True
         # Check each non-blank body line individually so that mixed content is handled correctly.
         for line in lines[1:]:
             stripped = line.strip()
@@ -281,6 +287,14 @@ def has_critical_or_major_issues(report_text: str) -> bool:
             stripped = re.sub(r"[*_`]", "", stripped).strip()
             if stripped and not _NONE_RE.match(stripped):
                 return True
+
+    # Fallback: if the LLM did not use #### headers, scan for "N Critical/Major issue" patterns.
+    if not found_header:
+        for match in _ISSUE_COUNT_RE.finditer(report_text):
+            count = int(match.group(1))
+            if count > 0:
+                return True
+
     return False
 
 
@@ -354,14 +368,21 @@ async def _combine_reviews(
 Your tasks:
 
 1. For each Critical and Major issue raised by any reviewer, judge whether it is valid, a false positive, or a duplicate.
-2. Produce a single consolidated Markdown report with these sections:
-   #### Critical (validated)
-   #### Major (validated)
-   #### Minor (consolidated)
-   #### Enhancement (consolidated)
-   #### Dismissed (issues you rejected and why)
+2. Produce a single consolidated Markdown report using EXACTLY these section headers (do not rephrase or reformat them):
+
+#### Critical (validated)
+
+#### Major (validated)
+
+#### Minor (consolidated)
+
+#### Enhancement (consolidated)
+
+#### Dismissed (issues you rejected and why)
+
 3. Under Critical and Major, only include issues you have validated as real.
-   If there are none, write "None".
+   If there are none, write "None" on the line immediately after the header.
+4. Do NOT use any other heading format. Every section MUST start with #### followed by the exact text shown above.
 
 --- REVIEWS ---
 {combined_input}"""
@@ -522,8 +543,32 @@ async def run_final_validation(state: ReviewState) -> dict:
     )
 
 
+async def finalize_early(state: ReviewState) -> dict:
+    """Rename current iteration's review files to final_validation_* instead of running a new pass."""
+    iteration = state["iteration"]
+    workdir = state["workdir"]
+    review_dir = Path(workdir) / REVIEW_DIR_NAME
+    prefix = FINAL_VALIDATION_PREFIX
+    iter_prefix = f"iter{iteration}_"
+
+    for _, filename in REVIEWER_MODELS:
+        src = review_dir / f"{iter_prefix}{filename}"
+        dst = review_dir / f"{prefix}_{filename}"
+        if src.exists():
+            src.rename(dst)
+
+    combined_src = review_dir / f"{iter_prefix}combined.md"
+    combined_dst = review_dir / f"{prefix}_combined.md"
+    if combined_src.exists():
+        combined_src.rename(combined_dst)
+
+    return {"review_passes_completed": state["review_passes_completed"]}
+
+
 def should_implement(state: ReviewState) -> str:
     if not state["has_critical_or_major"]:
+        if state["iteration"] < MAX_ITERATIONS:
+            return "finalize_early"
         return "final_validation"
     return "implement"
 
@@ -549,6 +594,7 @@ def build_graph() -> StateGraph:
     builder.add_node("reviewers", run_reviewers)
     builder.add_node("combiner", run_combiner)
     builder.add_node("implementer", run_implementer)
+    builder.add_node("finalize_early", finalize_early)
     builder.add_node("final_validation", run_final_validation)
 
     builder.add_edge(START, "reviewers")
@@ -558,6 +604,7 @@ def build_graph() -> StateGraph:
         should_implement,
         {
             "implement": "implementer",
+            "finalize_early": "finalize_early",
             "final_validation": "final_validation",
         }
     )
@@ -569,6 +616,7 @@ def build_graph() -> StateGraph:
             "final_validation": "final_validation",
         }
     )
+    builder.add_edge("finalize_early", END)
     builder.add_edge("final_validation", END)
 
     return builder.compile(checkpointer=MemorySaver())

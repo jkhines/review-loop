@@ -17,6 +17,7 @@ from review_loop import (
     run_implementer,
     run_reviewers,
     run_final_validation,
+    finalize_early,
     should_implement,
     should_continue,
     after_implementer,
@@ -507,6 +508,26 @@ class TestHasCriticalOrMajorIssues:
         report = "#### Critical\n- None\n- None\n\n#### Major\n- N/A\n- None.\n"
         assert has_critical_or_major_issues(report) is False
 
+    def test_fallback_detects_bold_major_count(self):
+        report = "**3 Major issues validated as real:**\n1. Something bad\n2. Another thing\n3. Third thing\n"
+        assert has_critical_or_major_issues(report) is True
+
+    def test_fallback_detects_bold_critical_count(self):
+        report = "**1 Critical issue found:**\n- SQL injection\n"
+        assert has_critical_or_major_issues(report) is True
+
+    def test_fallback_ignores_zero_major(self):
+        report = "**0 Major issues found.**\n**0 Critical issues found.**\n"
+        assert has_critical_or_major_issues(report) is False
+
+    def test_fallback_detects_n_major_issues(self):
+        report = "2 Major issues:\n1. Bug A\n2. Bug B\n"
+        assert has_critical_or_major_issues(report) is True
+
+    def test_fallback_no_headers_no_keywords_is_false(self):
+        report = "Everything looks good. No problems found.\n"
+        assert has_critical_or_major_issues(report) is False
+
 
 # --- should_implement / should_continue ---
 
@@ -516,8 +537,12 @@ class TestShouldImplement:
         state = {"has_critical_or_major": True, "iteration": 0}
         assert should_implement(state) == "implement"
 
-    def test_done_when_no_issues(self):
+    def test_finalize_early_when_no_issues_before_max(self):
         state = {"has_critical_or_major": False, "iteration": 0}
+        assert should_implement(state) == "finalize_early"
+
+    def test_final_validation_when_no_issues_at_max(self):
+        state = {"has_critical_or_major": False, "iteration": MAX_ITERATIONS}
         assert should_implement(state) == "final_validation"
 
     def test_implement_at_last_iteration(self):
@@ -590,6 +615,7 @@ class TestGraphStructure:
         assert "reviewers" in node_names
         assert "combiner" in node_names
         assert "implementer" in node_names
+        assert "finalize_early" in node_names
         assert "final_validation" in node_names
 
     def test_reviewer_models_configured(self):
@@ -796,6 +822,65 @@ class TestRunReviewersPartialFailure:
 
 
 # --- git fetch in branch mode ---
+
+
+class TestFinalizeEarly:
+    @pytest.mark.asyncio
+    async def test_renames_iter_files_to_final_validation(self, tmp_path):
+        """finalize_early should rename iterN files to final_validation files."""
+        review_dir = tmp_path / REVIEW_DIR_NAME
+        review_dir.mkdir(exist_ok=True)
+        review_files = []
+        for _, filename in REVIEWER_MODELS:
+            p = review_dir / f"iter1_{filename}"
+            p.write_text("review content")
+            review_files.append(str(p))
+        combined = review_dir / "iter1_combined.md"
+        combined.write_text("combined content")
+        state: ReviewState = {
+            "iteration": 1,
+            "review_passes_completed": 2,
+            "review_files": review_files,
+            "combined_report": "combined content",
+            "has_critical_or_major": False,
+            "workdir": str(tmp_path),
+            "diff_scope": DiffScope.UNSTAGED,
+            "branch": "",
+            "base_branch": "main",
+        }
+        result = await finalize_early(state)
+        for _, filename in REVIEWER_MODELS:
+            assert not (review_dir / f"iter1_{filename}").exists()
+            assert (review_dir / f"final_validation_{filename}").exists()
+        assert not (review_dir / "iter1_combined.md").exists()
+        assert (review_dir / "final_validation_combined.md").exists()
+        assert result["review_passes_completed"] == 2
+
+    @pytest.mark.asyncio
+    async def test_does_not_increment_review_passes(self, tmp_path):
+        """finalize_early should not add a review pass since no new review was run."""
+        review_dir = tmp_path / REVIEW_DIR_NAME
+        review_dir.mkdir(exist_ok=True)
+        review_files = []
+        for _, filename in REVIEWER_MODELS:
+            p = review_dir / f"iter0_{filename}"
+            p.write_text("review content")
+            review_files.append(str(p))
+        combined = review_dir / "iter0_combined.md"
+        combined.write_text("combined content")
+        state: ReviewState = {
+            "iteration": 0,
+            "review_passes_completed": 1,
+            "review_files": review_files,
+            "combined_report": "combined content",
+            "has_critical_or_major": False,
+            "workdir": str(tmp_path),
+            "diff_scope": DiffScope.UNSTAGED,
+            "branch": "",
+            "base_branch": "main",
+        }
+        result = await finalize_early(state)
+        assert result["review_passes_completed"] == 1
 
 
 class TestFinalValidation:
