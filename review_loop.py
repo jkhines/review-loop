@@ -70,6 +70,15 @@ class ReviewState(TypedDict):
 # --- Helpers ---
 
 
+def _clean_llm_scratch_files(workdir: str) -> None:
+    """Remove scratch files that cursor-agent may create in the working directory root."""
+    workdir_path = Path(workdir)
+    for pattern in ("review*.md", "code_review*.md"):
+        for f in workdir_path.glob(pattern):
+            if f.is_file():
+                f.unlink()
+
+
 def load_code_review_rule() -> str:
     if CODE_REVIEW_RULE.exists():
         return CODE_REVIEW_RULE.read_text().strip()
@@ -673,7 +682,7 @@ async def run_final_validation(state: ReviewState) -> dict:
 
 
 async def finalize_early(state: ReviewState) -> dict:
-    """Copy current iteration's review files to final_validation_* instead of running a new pass."""
+    """Rename current iteration's review files to final_validation_* instead of running a new pass."""
     iteration = state["iteration"]
     workdir = state["workdir"]
     review_dir = Path(workdir) / REVIEW_DIR_NAME
@@ -684,12 +693,12 @@ async def finalize_early(state: ReviewState) -> dict:
         src = review_dir / f"{iter_prefix}{filename}"
         dst = review_dir / f"{prefix}_{filename}"
         if src.exists():
-            shutil.copy2(src, dst)
+            src.rename(dst)
 
     combined_src = review_dir / f"{iter_prefix}combined.md"
     combined_dst = review_dir / f"{prefix}_combined.md"
     if combined_src.exists():
-        shutil.copy2(combined_src, combined_dst)
+        combined_src.rename(combined_dst)
 
     return {"review_passes_completed": state["review_passes_completed"], "ran_final_validation": False}
 
@@ -772,6 +781,7 @@ async def run_review_loop(
             shutil.rmtree(review_dir)
         elif review_dir.exists():
             review_dir.unlink()
+        _clean_llm_scratch_files(resolved)
     review_dir.mkdir(exist_ok=True)
 
     final_state = await graph.ainvoke(
@@ -795,6 +805,8 @@ async def run_review_loop(
     still_open = final_state["has_critical_or_major"]
     workdir_path = Path(final_state["workdir"])
     review_dir = workdir_path / REVIEW_DIR_NAME
+
+    _clean_llm_scratch_files(final_state["workdir"])
 
     print(f"\nReview loop complete. Review passes completed: {passes}")
     validation_report = review_dir / f"{FINAL_VALIDATION_PREFIX}_combined.md"

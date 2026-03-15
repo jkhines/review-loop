@@ -23,6 +23,7 @@ from review_loop import (
     after_implementer,
     _extract_resolved_summary,
     _get_empty_tree_sha,
+    _clean_llm_scratch_files,
     MAX_ITERATIONS,
     REVIEWER_MODELS,
     REVIEW_DIR_NAME,
@@ -1288,9 +1289,9 @@ class TestFinalizeEarly:
         }
         result = await finalize_early(state)
         for _, filename in REVIEWER_MODELS:
-            assert (review_dir / f"iter1_{filename}").exists()
+            assert not (review_dir / f"iter1_{filename}").exists()
             assert (review_dir / f"final_validation_{filename}").exists()
-        assert (review_dir / "iter1_combined.md").exists()
+        assert not (review_dir / "iter1_combined.md").exists()
         assert (review_dir / "final_validation_combined.md").exists()
         assert result["review_passes_completed"] == 2
         assert result["ran_final_validation"] is False
@@ -1475,6 +1476,29 @@ class TestResolveBranchRefPrefersLocal:
 
 
 # --- run_review_loop --no-clean ---
+
+
+class TestCleanLlmScratchFiles:
+    def test_removes_review_md_files(self, tmp_path):
+        (tmp_path / "review.md").write_text("scratch")
+        (tmp_path / "review_report.md").write_text("scratch")
+        (tmp_path / "code_review.md").write_text("scratch")
+        (tmp_path / "code_review_final.md").write_text("scratch")
+        (tmp_path / "unrelated.md").write_text("keep")
+        _clean_llm_scratch_files(str(tmp_path))
+        assert not (tmp_path / "review.md").exists()
+        assert not (tmp_path / "review_report.md").exists()
+        assert not (tmp_path / "code_review.md").exists()
+        assert not (tmp_path / "code_review_final.md").exists()
+        assert (tmp_path / "unrelated.md").exists()
+
+    def test_does_not_remove_directories(self, tmp_path):
+        (tmp_path / "review_dir.md").mkdir()
+        _clean_llm_scratch_files(str(tmp_path))
+        assert (tmp_path / "review_dir.md").exists()
+
+    def test_noop_on_clean_directory(self, tmp_path):
+        _clean_llm_scratch_files(str(tmp_path))
 
 
 class TestRunReviewLoopNoClean:
