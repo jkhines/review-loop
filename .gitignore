@@ -1,0 +1,6 @@
+.code-review
+__pycache__/
+*.py[cod]
+*.pdf
+.pytest_cache/
+

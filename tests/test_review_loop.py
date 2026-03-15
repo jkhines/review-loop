@@ -1,0 +1,863 @@
+"""Unit tests for review_loop pure logic."""
+
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+from review_loop import (
+    CursorAgentError,
+    DiffScope,
+    ReviewState,
+    build_graph,
+    get_diff,
+    has_critical_or_major_issues,
+    load_code_review_rule,
+    run_combiner,
+    run_cursor_agent,
+    run_implementer,
+    run_reviewers,
+    run_final_validation,
+    finalize_early,
+    should_implement,
+    should_continue,
+    after_implementer,
+    MAX_ITERATIONS,
+    REVIEWER_MODELS,
+    REVIEW_DIR_NAME,
+    FINAL_VALIDATION_PREFIX,
+)
+
+
+# --- DiffScope ---
+
+
+class TestDiffScope:
+    def test_enum_values(self):
+        assert DiffScope.UNSTAGED == "unstaged"
+        assert DiffScope.STAGED == "staged"
+        assert DiffScope.BRANCH == "branch"
+
+
+# --- get_diff ---
+
+
+class TestGetDiff:
+    def test_unstaged_runs_git_diff(self):
+        ls_files_result = MagicMock(returncode=0, stdout="")
+        diff_result = MagicMock(returncode=0)
+        diff_result.stdout = "diff --git a/foo.py\n+new line\n"
+        with patch("subprocess.run", side_effect=[ls_files_result, diff_result]) as mock_run:
+            result = get_diff("/tmp/repo", DiffScope.UNSTAGED)
+            mock_run.assert_any_call(
+                ["git", "diff"],
+                cwd="/tmp/repo",
+                capture_output=True,
+                text=True,
+            )
+            assert result == "diff --git a/foo.py\n+new line"
+
+    def test_staged_runs_git_diff_cached(self):
+        head_check = MagicMock(returncode=0)
+        diff_result = MagicMock(returncode=0)
+        diff_result.stdout = "diff --git a/bar.py\n+staged line\n"
+        with patch("subprocess.run", side_effect=[head_check, diff_result]) as mock_run:
+            result = get_diff("/tmp/repo", DiffScope.STAGED)
+            mock_run.assert_any_call(
+                ["git", "diff", "--cached"],
+                cwd="/tmp/repo",
+                capture_output=True,
+                text=True,
+            )
+            assert result == "diff --git a/bar.py\n+staged line"
+
+    def test_branch_runs_merge_base_diff(self):
+        fetch_result = MagicMock(returncode=0, stderr="")
+        rev_parse_result = MagicMock(returncode=0, stdout="feature\n")
+        merge_base_result = MagicMock(returncode=0, stdout="abc123\n", stderr="")
+        diff_result = MagicMock(returncode=0)
+        diff_result.stdout = "diff --git a/baz.py\n+branch line\n"
+        with patch("subprocess.run", side_effect=[fetch_result, rev_parse_result, merge_base_result, diff_result]) as mock_run:
+            result = get_diff("/tmp/repo", DiffScope.BRANCH, branch="feature", base_branch="main")
+            assert mock_run.call_count == 4
+            mock_run.assert_any_call(
+                ["git", "fetch", "origin"],
+                cwd="/tmp/repo", capture_output=True, text=True,
+            )
+            mock_run.assert_any_call(
+                ["git", "merge-base", "origin/main", "origin/feature"],
+                cwd="/tmp/repo", capture_output=True, text=True,
+            )
+            mock_run.assert_any_call(
+                ["git", "diff", "abc123", "origin/feature"],
+                cwd="/tmp/repo", capture_output=True, text=True,
+            )
+            assert result == "diff --git a/baz.py\n+branch line"
+
+    def test_branch_merge_base_failure_raises(self):
+        fetch_result = MagicMock(returncode=0, stderr="")
+        rev_parse_result = MagicMock(returncode=0, stdout="nonexistent\n")
+        merge_base_result = MagicMock(returncode=1, stdout="", stderr="fatal: Not a valid object name\n")
+        with patch("subprocess.run", side_effect=[fetch_result, rev_parse_result, merge_base_result]):
+            with pytest.raises(RuntimeError, match="git merge-base failed"):
+                get_diff("/tmp/repo", DiffScope.BRANCH, branch="nonexistent", base_branch="main")
+
+    def test_branch_empty_string_raises_value_error(self):
+        with pytest.raises(ValueError, match="branch.*must not be empty"):
+            get_diff("/tmp/repo", DiffScope.BRANCH, branch="", base_branch="main")
+
+    def test_unstaged_warns_on_untracked_files(self):
+        ls_files_result = MagicMock(returncode=0, stdout="new_file.py\0another.py\0")
+        diff_result = MagicMock(returncode=0, stdout="diff --git a/foo.py\n+changed\n")
+        with patch("subprocess.run", side_effect=[ls_files_result, diff_result]), \
+             patch("review_loop.print") as mock_print:
+            result = get_diff("/tmp/repo", DiffScope.UNSTAGED)
+            assert result == "diff --git a/foo.py\n+changed"
+            mock_print.assert_called_once()
+            warning = mock_print.call_args[0][0]
+            assert "untracked" in warning.lower()
+            assert "new_file.py" in warning
+            assert "another.py" in warning
+
+    def test_unstaged_no_warning_when_no_untracked(self):
+        ls_files_result = MagicMock(returncode=0, stdout="")
+        diff_result = MagicMock(returncode=0, stdout="diff --git a/foo.py\n+changed\n")
+        with patch("subprocess.run", side_effect=[ls_files_result, diff_result]), \
+             patch("review_loop.print") as mock_print:
+            get_diff("/tmp/repo", DiffScope.UNSTAGED)
+            mock_print.assert_not_called()
+
+    def test_branch_warns_when_head_differs(self):
+        fetch_result = MagicMock(returncode=0, stderr="")
+        rev_parse_result = MagicMock(returncode=0, stdout="feature\n")
+        merge_base_result = MagicMock(returncode=0, stdout="abc123\n", stderr="")
+        diff_result = MagicMock(returncode=0, stdout="diff --git a/baz.py\n+line\n")
+        with patch("subprocess.run", side_effect=[fetch_result, rev_parse_result, merge_base_result, diff_result]), \
+             patch("review_loop.print") as mock_print:
+            get_diff("/tmp/repo", DiffScope.BRANCH, branch="other-branch", base_branch="main")
+            mock_print.assert_called_once()
+            warning = mock_print.call_args[0][0]
+            assert "WARNING" in warning
+            assert "other-branch" in warning
+
+    def test_branch_no_warning_when_head_matches(self):
+        fetch_result = MagicMock(returncode=0, stderr="")
+        rev_parse_result = MagicMock(returncode=0, stdout="other-branch\n")
+        merge_base_result = MagicMock(returncode=0, stdout="abc123\n", stderr="")
+        diff_result = MagicMock(returncode=0, stdout="diff --git a/baz.py\n+line\n")
+        with patch("subprocess.run", side_effect=[fetch_result, rev_parse_result, merge_base_result, diff_result]), \
+             patch("review_loop.print") as mock_print:
+            get_diff("/tmp/repo", DiffScope.BRANCH, branch="other-branch", base_branch="main")
+            mock_print.assert_not_called()
+
+    def test_nonzero_returncode_raises_runtime_error(self):
+        mock_result = MagicMock(returncode=128)
+        mock_result.stderr = "fatal: not a git repository"
+        with patch("subprocess.run", return_value=mock_result):
+            with pytest.raises(RuntimeError, match="git diff failed"):
+                get_diff("/tmp/repo", DiffScope.UNSTAGED)
+
+    def test_empty_diff_raises_with_hint(self):
+        mock_result = MagicMock(returncode=0)
+        mock_result.stdout = ""
+        with patch("subprocess.run", return_value=mock_result):
+            with pytest.raises(ValueError, match="No unstaged changes found"):
+                get_diff("/tmp/repo", DiffScope.UNSTAGED)
+
+    def test_empty_staged_diff_raises_with_hint(self):
+        mock_result = MagicMock(returncode=0)
+        mock_result.stdout = ""
+        with patch("subprocess.run", return_value=mock_result):
+            with pytest.raises(ValueError, match="No staged changes found"):
+                get_diff("/tmp/repo", DiffScope.STAGED)
+
+    def test_empty_branch_diff_raises_with_hint(self):
+        fetch_result = MagicMock(returncode=0, stderr="")
+        rev_parse_result = MagicMock(returncode=0, stdout="foo\n")
+        merge_base_result = MagicMock(returncode=0, stdout="abc123\n", stderr="")
+        diff_result = MagicMock(returncode=0, stdout="")
+        with patch("subprocess.run", side_effect=[fetch_result, rev_parse_result, merge_base_result, diff_result]):
+            with pytest.raises(ValueError, match="No diff between origin/main and origin/foo"):
+                get_diff("/tmp/repo", DiffScope.BRANCH, branch="foo", base_branch="main")
+
+    def test_staged_uses_head_on_later_iterations(self):
+        head_check = MagicMock(returncode=0)
+        ls_new_result = MagicMock(returncode=0, stdout="")
+        diff_result = MagicMock(returncode=0)
+        diff_result.stdout = "diff --git a/bar.py\n+staged and unstaged changes\n"
+        with patch("subprocess.run", side_effect=[head_check, ls_new_result, diff_result]):
+            result = get_diff("/tmp/repo", DiffScope.STAGED, iteration=1)
+            assert result == "diff --git a/bar.py\n+staged and unstaged changes"
+
+    def test_staged_diffs_empty_tree_against_working_tree_when_no_head_later_iteration(self):
+        empty_tree = "abc123emptytree"
+        head_check = MagicMock(returncode=128)
+        hash_object_result = MagicMock(returncode=0, stdout=f"{empty_tree}\n")
+        ls_new_result = MagicMock(returncode=0, stdout="")
+        diff_result = MagicMock(returncode=0)
+        diff_result.stdout = "diff --git a/bar.py\n+initial staged and fixes\n"
+        with patch("subprocess.run", side_effect=[head_check, hash_object_result, ls_new_result, diff_result]):
+            result = get_diff("/tmp/repo", DiffScope.STAGED, iteration=1)
+            assert result == "diff --git a/bar.py\n+initial staged and fixes"
+
+    def test_branch_diffs_working_tree_on_later_iterations(self):
+        fetch_result = MagicMock(returncode=0, stderr="")
+        rev_parse_result = MagicMock(returncode=0, stdout="feature\n")
+        merge_base_result = MagicMock(returncode=0, stdout="def456\n", stderr="")
+        ls_new_result = MagicMock(returncode=0, stdout="")
+        diff_result = MagicMock(returncode=0)
+        diff_result.stdout = "diff --git a/baz.py\n+branch line and fix\n"
+        with patch("subprocess.run", side_effect=[fetch_result, rev_parse_result, merge_base_result, ls_new_result, diff_result]):
+            result = get_diff("/tmp/repo", DiffScope.BRANCH, branch="feature", base_branch="main", iteration=2)
+            assert result == "diff --git a/baz.py\n+branch line and fix"
+
+    def test_unstaged_runs_git_add_intent_to_add_on_later_iterations(self):
+        ls_files_result = MagicMock(returncode=0, stdout="")
+        ls_new_result = MagicMock(returncode=0, stdout="new_file.py\0")
+        add_n_result = MagicMock(returncode=0)
+        diff_result = MagicMock(returncode=0)
+        diff_result.stdout = "diff --git a/foo.py\n+new line\n"
+        reset_result = MagicMock(returncode=0)
+        with patch("subprocess.run", side_effect=[ls_files_result, ls_new_result, add_n_result, diff_result, reset_result]) as mock_run:
+            result = get_diff("/tmp/repo", DiffScope.UNSTAGED, iteration=1)
+            mock_run.assert_any_call(
+                ["git", "add", "-N", "--", "new_file.py"],
+                cwd="/tmp/repo", capture_output=True,
+            )
+            mock_run.assert_any_call(
+                ["git", "reset", "--", "new_file.py"],
+                cwd="/tmp/repo", capture_output=True,
+            )
+            assert result == "diff --git a/foo.py\n+new line"
+
+    def test_unstaged_does_not_run_git_add_intent_to_add_on_iteration_zero(self):
+        ls_files_result = MagicMock(returncode=0, stdout="")
+        diff_result = MagicMock(returncode=0)
+        diff_result.stdout = "diff --git a/foo.py\n+new line\n"
+        with patch("subprocess.run", side_effect=[ls_files_result, diff_result]) as mock_run:
+            get_diff("/tmp/repo", DiffScope.UNSTAGED, iteration=0)
+            for call in mock_run.call_args_list:
+                assert call[0][0][:3] != ["git", "add", "-N"]
+
+    def test_staged_runs_git_add_intent_to_add_on_later_iterations(self):
+        head_check = MagicMock(returncode=0)
+        ls_new_result = MagicMock(returncode=0, stdout="new_file.py\0")
+        add_n_result = MagicMock(returncode=0)
+        diff_result = MagicMock(returncode=0)
+        diff_result.stdout = "diff --git a/bar.py\n+staged and unstaged changes\n"
+        reset_result = MagicMock(returncode=0)
+        with patch("subprocess.run", side_effect=[head_check, ls_new_result, add_n_result, diff_result, reset_result]) as mock_run:
+            result = get_diff("/tmp/repo", DiffScope.STAGED, iteration=1)
+            mock_run.assert_any_call(
+                ["git", "add", "-N", "--", "new_file.py"],
+                cwd="/tmp/repo", capture_output=True,
+            )
+            mock_run.assert_any_call(
+                ["git", "reset", "--", "new_file.py"],
+                cwd="/tmp/repo", capture_output=True,
+            )
+            assert result == "diff --git a/bar.py\n+staged and unstaged changes"
+
+    def test_branch_runs_git_add_intent_to_add_on_later_iterations(self):
+        fetch_result = MagicMock(returncode=0, stderr="")
+        rev_parse_result = MagicMock(returncode=0, stdout="feature\n")
+        merge_base_result = MagicMock(returncode=0, stdout="def456\n", stderr="")
+        ls_new_result = MagicMock(returncode=0, stdout="new_file.py\0")
+        add_n_result = MagicMock(returncode=0)
+        diff_result = MagicMock(returncode=0)
+        diff_result.stdout = "diff --git a/baz.py\n+branch line and fix\n"
+        reset_result = MagicMock(returncode=0)
+        with patch("subprocess.run", side_effect=[fetch_result, rev_parse_result, merge_base_result, ls_new_result, add_n_result, diff_result, reset_result]) as mock_run:
+            result = get_diff("/tmp/repo", DiffScope.BRANCH, branch="feature", base_branch="main", iteration=2)
+            mock_run.assert_any_call(
+                ["git", "add", "-N", "--", "new_file.py"],
+                cwd="/tmp/repo", capture_output=True,
+            )
+            mock_run.assert_any_call(
+                ["git", "reset", "--", "new_file.py"],
+                cwd="/tmp/repo", capture_output=True,
+            )
+            assert result == "diff --git a/baz.py\n+branch line and fix"
+
+    def test_unstaged_warns_on_untracked_files_with_spaces(self):
+        ls_files_result = MagicMock(returncode=0, stdout="file with spaces.py\0another file.py\0")
+        diff_result = MagicMock(returncode=0, stdout="diff --git a/foo.py\n+changed\n")
+        with patch("subprocess.run", side_effect=[ls_files_result, diff_result]), \
+             patch("review_loop.print") as mock_print:
+            result = get_diff("/tmp/repo", DiffScope.UNSTAGED)
+            assert result == "diff --git a/foo.py\n+changed"
+            mock_print.assert_called_once()
+            warning = mock_print.call_args[0][0]
+            assert "file with spaces.py" in warning
+            assert "another file.py" in warning
+
+    def test_intent_to_add_handles_filenames_with_spaces(self):
+        ls_files_result = MagicMock(returncode=0, stdout="")
+        ls_new_result = MagicMock(returncode=0, stdout="file with spaces.py\0")
+        add_n_result = MagicMock(returncode=0)
+        diff_result = MagicMock(returncode=0)
+        diff_result.stdout = "diff --git a/foo.py\n+new line\n"
+        reset_result = MagicMock(returncode=0)
+        with patch("subprocess.run", side_effect=[ls_files_result, ls_new_result, add_n_result, diff_result, reset_result]) as mock_run:
+            result = get_diff("/tmp/repo", DiffScope.UNSTAGED, iteration=1)
+            mock_run.assert_any_call(
+                ["git", "add", "-N", "--", "file with spaces.py"],
+                cwd="/tmp/repo", capture_output=True,
+            )
+            mock_run.assert_any_call(
+                ["git", "reset", "--", "file with spaces.py"],
+                cwd="/tmp/repo", capture_output=True,
+            )
+            assert result == "diff --git a/foo.py\n+new line"
+
+    def test_empty_diff_returns_empty_string_on_later_iterations(self):
+        ls_files_result = MagicMock(returncode=0, stdout="")
+        ls_new_result = MagicMock(returncode=0, stdout="")
+        diff_result = MagicMock(returncode=0, stdout="")
+        with patch("subprocess.run", side_effect=[ls_files_result, ls_new_result, diff_result]):
+            result = get_diff("/tmp/repo", DiffScope.UNSTAGED, iteration=1)
+            assert result == ""
+
+    def test_empty_diff_still_raises_on_iteration_zero(self):
+        mock_result = MagicMock(returncode=0, stdout="")
+        with patch("subprocess.run", return_value=mock_result):
+            with pytest.raises(ValueError, match="No unstaged changes found"):
+                get_diff("/tmp/repo", DiffScope.UNSTAGED, iteration=0)
+
+    def test_branch_errors_when_head_differs_on_later_iterations(self):
+        fetch_result = MagicMock(returncode=0, stderr="")
+        rev_parse_result = MagicMock(returncode=0, stdout="main\n")
+        with patch("subprocess.run", side_effect=[fetch_result, rev_parse_result]):
+            with pytest.raises(RuntimeError, match="HEAD is on 'main', not 'feature'"):
+                get_diff("/tmp/repo", DiffScope.BRANCH, branch="feature", base_branch="main", iteration=1)
+
+    def test_staged_uses_cached_on_iteration_zero(self):
+        head_check = MagicMock(returncode=0)
+        diff_result = MagicMock(returncode=0)
+        diff_result.stdout = "diff --git a/bar.py\n+staged line\n"
+        with patch("subprocess.run", side_effect=[head_check, diff_result]) as mock_run:
+            result = get_diff("/tmp/repo", DiffScope.STAGED, iteration=0)
+            mock_run.assert_any_call(
+                ["git", "diff", "--cached"],
+                cwd="/tmp/repo",
+                capture_output=True,
+                text=True,
+            )
+            assert result == "diff --git a/bar.py\n+staged line"
+
+
+# --- has_critical_or_major_issues ---
+
+
+class TestHasCriticalOrMajorIssues:
+    def test_critical_section_with_content(self):
+        report = "## Summary\nLooks fine.\n\n#### Critical\n- SQL injection in auth.py:42\n\n#### Major\nNone\n"
+        assert has_critical_or_major_issues(report) is True
+
+    def test_major_section_with_content(self):
+        report = "#### Critical\nNone\n\n#### Major\n- Missing null check in handler.py:10\n"
+        assert has_critical_or_major_issues(report) is True
+
+    def test_both_none(self):
+        report = "#### Critical\nNone\n\n#### Major\nNone\n\n#### Minor\n- Typo in docs\n"
+        assert has_critical_or_major_issues(report) is False
+
+    def test_empty_sections(self):
+        report = "#### Critical\n\n#### Major\n\n#### Minor\n- Something\n"
+        assert has_critical_or_major_issues(report) is False
+
+    def test_none_dot(self):
+        report = "#### Critical\nNone.\n\n#### Major\nNone.\n"
+        assert has_critical_or_major_issues(report) is False
+
+    def test_n_a(self):
+        report = "#### Critical\nN/A\n\n#### Major\nN/A\n"
+        assert has_critical_or_major_issues(report) is False
+
+    def test_case_insensitive(self):
+        report = "#### critical\n- Real issue\n\n#### major\nNone\n"
+        assert has_critical_or_major_issues(report) is True
+
+    def test_dash_none_treated_as_empty(self):
+        report = "#### Critical\n- None\n\n#### Major\n- None\n"
+        assert has_critical_or_major_issues(report) is False
+
+    def test_star_na_treated_as_empty(self):
+        report = "#### Critical\n* N/A\n\n#### Major\n* N/A\n"
+        assert has_critical_or_major_issues(report) is False
+
+    def test_numbered_none_treated_as_empty(self):
+        report = "#### Critical\n1. None\n\n#### Major\n1) None.\n"
+        assert has_critical_or_major_issues(report) is False
+
+    def test_plus_none_treated_as_empty(self):
+        report = "#### Critical\n+ None\n\n#### Major\n+ none.\n"
+        assert has_critical_or_major_issues(report) is False
+
+    def test_dash_real_issue_still_detected(self):
+        report = "#### Critical\n- SQL injection in auth.py\n\n#### Major\n- None\n"
+        assert has_critical_or_major_issues(report) is True
+
+    def test_bold_none_treated_as_empty(self):
+        report = "#### Critical\n**None**\n\n#### Major\n- **None.**\n"
+        assert has_critical_or_major_issues(report) is False
+
+    def test_italic_none_treated_as_empty(self):
+        report = "#### Critical\n_None_\n\n#### Major\n*N/A*\n"
+        assert has_critical_or_major_issues(report) is False
+
+    def test_backtick_none_treated_as_empty(self):
+        report = "#### Critical\n`None`\n\n#### Major\n`N/A`\n"
+        assert has_critical_or_major_issues(report) is False
+
+    def test_bold_header_detected(self):
+        report = "#### **Critical**\n- SQL injection in auth.py\n\n#### **Major**\nNone\n"
+        assert has_critical_or_major_issues(report) is True
+
+    def test_bold_header_none_treated_as_empty(self):
+        report = "#### **Critical**\nNone\n\n#### **Major**\nNone\n"
+        assert has_critical_or_major_issues(report) is False
+
+    def test_blank_line_then_dash_none_treated_as_empty(self):
+        report = "#### Critical\n\n- None\n\n#### Major\n\n- None\n"
+        assert has_critical_or_major_issues(report) is False
+
+    def test_multiline_with_real_issue_after_none(self):
+        report = "#### Critical\n- None\n- SQL injection in auth.py\n\n#### Major\nNone\n"
+        assert has_critical_or_major_issues(report) is True
+
+    def test_multiline_all_none_lines(self):
+        report = "#### Critical\n- None\n- None\n\n#### Major\n- N/A\n- None.\n"
+        assert has_critical_or_major_issues(report) is False
+
+
+# --- should_implement / should_continue ---
+
+
+class TestShouldImplement:
+    def test_implement_when_issues(self):
+        state = {"has_critical_or_major": True, "iteration": 0}
+        assert should_implement(state) == "implement"
+
+    def test_done_when_no_issues(self):
+        state = {"has_critical_or_major": False, "iteration": 0}
+        assert should_implement(state) == "finalize_early"
+
+    def test_implement_at_last_iteration(self):
+        state = {"has_critical_or_major": True, "iteration": MAX_ITERATIONS - 1}
+        assert should_implement(state) == "implement"
+
+    def test_done_when_issues_at_max_iterations(self):
+        state = {"has_critical_or_major": True, "iteration": MAX_ITERATIONS}
+        assert should_implement(state) == "implement"
+
+
+class TestAfterImplementer:
+    def test_loops_when_under_max(self):
+        state = {"iteration": 1}
+        assert after_implementer(state) == "loop"
+
+    def test_validates_when_at_max_iterations(self):
+        state = {"iteration": MAX_ITERATIONS}
+        assert after_implementer(state) == "final_validation"
+
+    def test_validates_when_over_max_iterations(self):
+        state = {"iteration": MAX_ITERATIONS + 1}
+        assert after_implementer(state) == "final_validation"
+
+
+class TestShouldContinue:
+    """should_continue is no longer used but kept for backwards compat."""
+    def test_loops_when_under_max(self):
+        state = {"iteration": 1}
+        assert should_continue(state) == "loop"
+
+    def test_done_when_at_max_iterations(self):
+        state = {"iteration": MAX_ITERATIONS}
+        assert should_continue(state) == "done"
+
+    def test_done_when_over_max_iterations(self):
+        state = {"iteration": MAX_ITERATIONS + 1}
+        assert should_continue(state) == "done"
+
+
+# --- load_code_review_rule ---
+
+
+class TestLoadCodeReviewRule:
+    def test_reads_file_when_exists(self, tmp_path):
+        rule_file = tmp_path / "code-review.md"
+        rule_file.write_text("---\ncommand: /code-review\n---\nReview the code.\n")
+        with patch("review_loop.CODE_REVIEW_RULE", rule_file):
+            result = load_code_review_rule()
+            assert "Review the code." in result
+
+    def test_returns_empty_when_missing(self, tmp_path):
+        rule_file = tmp_path / "nonexistent.md"
+        with patch("review_loop.CODE_REVIEW_RULE", rule_file):
+            result = load_code_review_rule()
+            assert result == ""
+
+
+# --- Graph structure ---
+
+
+class TestGraphStructure:
+    def test_graph_builds_without_error(self):
+        graph = build_graph()
+        assert graph is not None
+
+    def test_graph_has_expected_nodes(self):
+        graph = build_graph()
+        node_names = set(graph.get_graph().nodes.keys())
+        assert "reviewers" in node_names
+        assert "combiner" in node_names
+        assert "implementer" in node_names
+        assert "final_validation" in node_names
+        assert "finalize_early" in node_names
+
+    def test_reviewer_models_configured(self):
+        assert len(REVIEWER_MODELS) == 3
+        for model, filename in REVIEWER_MODELS:
+            assert isinstance(model, str)
+            assert filename.endswith(".md")
+
+
+# --- Constants ---
+
+
+class TestConstants:
+    def test_max_iterations(self):
+        assert MAX_ITERATIONS == 15
+
+    def test_review_dir_name(self):
+        assert REVIEW_DIR_NAME == ".code-review"
+
+    def test_final_validation_prefix(self):
+        assert FINAL_VALIDATION_PREFIX == "final_validation"
+
+
+# --- run_combiner validation ---
+
+
+class TestCombinerValidation:
+    @pytest.mark.asyncio
+    async def test_raises_when_no_review_files_for_iteration(self, tmp_path):
+        review_dir = tmp_path / REVIEW_DIR_NAME
+        review_dir.mkdir()
+        # Create a file for a different iteration prefix.
+        (review_dir / "iter1_review_gpt5_codex.md").write_text("review content")
+        state: ReviewState = {
+            "iteration": 0,
+            "review_passes_completed": 0,
+            "review_files": [str(review_dir / "iter1_review_gpt5_codex.md")],
+            "combined_report": "",
+            "has_critical_or_major": False,
+            "workdir": str(tmp_path),
+            "diff_scope": DiffScope.UNSTAGED,
+            "branch": "",
+            "base_branch": "main",
+        }
+        with pytest.raises(RuntimeError, match="No review files found for iteration 0"):
+            await run_combiner(state)
+
+    @pytest.mark.asyncio
+    async def test_raises_when_review_file_is_empty(self, tmp_path):
+        review_dir = tmp_path / REVIEW_DIR_NAME
+        review_dir.mkdir()
+        files = []
+        for _, filename in REVIEWER_MODELS:
+            p = review_dir / f"iter0_{filename}"
+            p.write_text("")
+            files.append(str(p))
+        state: ReviewState = {
+            "iteration": 0,
+            "review_passes_completed": 0,
+            "review_files": files,
+            "combined_report": "",
+            "has_critical_or_major": False,
+            "workdir": str(tmp_path),
+            "diff_scope": DiffScope.UNSTAGED,
+            "branch": "",
+            "base_branch": "main",
+        }
+        with pytest.raises(RuntimeError, match="Review file is empty"):
+            await run_combiner(state)
+
+    @pytest.mark.asyncio
+    async def test_raises_when_review_file_missing_on_disk(self, tmp_path):
+        review_dir = tmp_path / REVIEW_DIR_NAME
+        review_dir.mkdir()
+        files = []
+        for _, filename in REVIEWER_MODELS:
+            files.append(str(review_dir / f"iter0_{filename}"))
+        state: ReviewState = {
+            "iteration": 0,
+            "review_passes_completed": 0,
+            "review_files": files,
+            "combined_report": "",
+            "has_critical_or_major": False,
+            "workdir": str(tmp_path),
+            "diff_scope": DiffScope.UNSTAGED,
+            "branch": "",
+            "base_branch": "main",
+        }
+        with pytest.raises(RuntimeError, match="Review file missing on disk"):
+            await run_combiner(state)
+
+
+# --- run_review_loop ---
+
+
+class TestRunReviewLoop:
+    @pytest.mark.asyncio
+    async def test_branch_scope_requires_branch_arg(self):
+        from review_loop import run_review_loop
+        with pytest.raises(ValueError, match="branch.*must not be empty"):
+            await run_review_loop(workdir="/tmp", diff_scope="branch", branch="")
+
+
+# --- run_implementer diff context ---
+
+
+class TestImplementerDiffContext:
+    @pytest.mark.asyncio
+    async def test_implementer_prompt_includes_diff(self, tmp_path):
+        """run_implementer should pass the current diff to cursor-agent."""
+        state: ReviewState = {
+            "iteration": 0,
+            "review_passes_completed": 1,
+            "review_files": [],
+            "combined_report": "#### Critical\n- Fix the bug\n",
+            "has_critical_or_major": True,
+            "workdir": str(tmp_path),
+            "diff_scope": DiffScope.UNSTAGED,
+            "branch": "",
+            "base_branch": "main",
+        }
+        fake_diff = "diff --git a/foo.py\n+new line"
+        with patch("review_loop.get_diff", return_value=fake_diff) as mock_diff, \
+             patch("review_loop.run_cursor_agent", return_value="Applied fixes.") as mock_agent:
+            result = await run_implementer(state)
+            mock_diff.assert_called_once()
+            prompt_arg = mock_agent.call_args[0][0]
+            assert "--- CURRENT DIFF ---" in prompt_arg
+            assert fake_diff in prompt_arg
+            assert "--- CONSOLIDATED REVIEW" in prompt_arg
+            assert result == {"iteration": 1}
+
+
+# --- run_cursor_agent ---
+
+
+class TestRunCursorAgent:
+    @pytest.mark.asyncio
+    async def test_raises_when_cursor_agent_not_found(self):
+        with patch("asyncio.create_subprocess_exec", side_effect=FileNotFoundError):
+            with pytest.raises(CursorAgentError, match="cursor-agent not found"):
+                await run_cursor_agent("prompt", model="opus-4.6", workdir="/tmp")
+
+
+# --- run_reviewers partial failure ---
+
+
+class TestRunReviewersPartialFailure:
+    @pytest.mark.asyncio
+    async def test_succeeds_when_one_reviewer_fails(self, tmp_path):
+        """A single reviewer failure should not abort the entire review pass."""
+        review_dir = tmp_path / REVIEW_DIR_NAME
+        review_dir.mkdir(exist_ok=True)
+        state: ReviewState = {
+            "iteration": 0,
+            "review_passes_completed": 0,
+            "review_files": [],
+            "combined_report": "",
+            "has_critical_or_major": False,
+            "workdir": str(tmp_path),
+            "diff_scope": DiffScope.UNSTAGED,
+            "branch": "",
+            "base_branch": "main",
+        }
+
+        async def mock_cursor_agent(prompt, model, workdir):
+            if model == "gemini-3.1-pro":
+                raise CursorAgentError("cursor-agent timed out")
+            return "#### Critical\nNone\n\n#### Major\nNone\n\n#### Minor\nNone\n\n#### Enhancement\nNone\n"
+
+        fake_diff = "diff --git a/foo.py\n+new line"
+        with patch("review_loop.get_diff", return_value=fake_diff), \
+             patch("review_loop.run_cursor_agent", side_effect=mock_cursor_agent), \
+             patch("review_loop.load_code_review_rule", return_value=""):
+            result = await run_reviewers(state)
+            assert len(result["review_files"]) == 2
+
+    @pytest.mark.asyncio
+    async def test_raises_when_all_reviewers_fail(self, tmp_path):
+        """If every reviewer fails, the node should raise."""
+        review_dir = tmp_path / REVIEW_DIR_NAME
+        review_dir.mkdir(exist_ok=True)
+        state: ReviewState = {
+            "iteration": 0,
+            "review_passes_completed": 0,
+            "review_files": [],
+            "combined_report": "",
+            "has_critical_or_major": False,
+            "workdir": str(tmp_path),
+            "diff_scope": DiffScope.UNSTAGED,
+            "branch": "",
+            "base_branch": "main",
+        }
+
+        async def mock_cursor_agent(prompt, model, workdir):
+            raise CursorAgentError("cursor-agent timed out")
+
+        fake_diff = "diff --git a/foo.py\n+new line"
+        with patch("review_loop.get_diff", return_value=fake_diff), \
+             patch("review_loop.run_cursor_agent", side_effect=mock_cursor_agent), \
+             patch("review_loop.load_code_review_rule", return_value=""):
+            with pytest.raises(RuntimeError, match="All reviewers failed"):
+                await run_reviewers(state)
+
+
+# --- git fetch in branch mode ---
+
+
+class TestFinalizeEarly:
+    @pytest.mark.asyncio
+    async def test_renames_iter_files_to_final_validation(self, tmp_path):
+        """finalize_early should rename iterN files to final_validation files."""
+        review_dir = tmp_path / REVIEW_DIR_NAME
+        review_dir.mkdir(exist_ok=True)
+        review_files = []
+        for _, filename in REVIEWER_MODELS:
+            p = review_dir / f"iter1_{filename}"
+            p.write_text("review content")
+            review_files.append(str(p))
+        combined = review_dir / "iter1_combined.md"
+        combined.write_text("combined content")
+        state: ReviewState = {
+            "iteration": 1,
+            "review_passes_completed": 2,
+            "review_files": review_files,
+            "combined_report": "combined content",
+            "has_critical_or_major": False,
+            "workdir": str(tmp_path),
+            "diff_scope": DiffScope.UNSTAGED,
+            "branch": "",
+            "base_branch": "main",
+        }
+        result = await finalize_early(state)
+        # Original iterN files should be gone.
+        for _, filename in REVIEWER_MODELS:
+            assert not (review_dir / f"iter1_{filename}").exists()
+            assert (review_dir / f"final_validation_{filename}").exists()
+        assert not (review_dir / "iter1_combined.md").exists()
+        assert (review_dir / "final_validation_combined.md").exists()
+        assert result["review_passes_completed"] == 2
+
+    @pytest.mark.asyncio
+    async def test_does_not_increment_review_passes(self, tmp_path):
+        """finalize_early should not add a review pass since no new review was run."""
+        review_dir = tmp_path / REVIEW_DIR_NAME
+        review_dir.mkdir(exist_ok=True)
+        review_files = []
+        for _, filename in REVIEWER_MODELS:
+            p = review_dir / f"iter0_{filename}"
+            p.write_text("review content")
+            review_files.append(str(p))
+        combined = review_dir / "iter0_combined.md"
+        combined.write_text("combined content")
+        state: ReviewState = {
+            "iteration": 0,
+            "review_passes_completed": 1,
+            "review_files": review_files,
+            "combined_report": "combined content",
+            "has_critical_or_major": False,
+            "workdir": str(tmp_path),
+            "diff_scope": DiffScope.UNSTAGED,
+            "branch": "",
+            "base_branch": "main",
+        }
+        result = await finalize_early(state)
+        assert result["review_passes_completed"] == 1
+
+
+class TestFinalValidation:
+    @pytest.mark.asyncio
+    async def test_produces_final_validation_files(self, tmp_path):
+        """run_final_validation should write final_validation_{model}.md and final_validation_combined.md."""
+        review_dir = tmp_path / REVIEW_DIR_NAME
+        review_dir.mkdir(exist_ok=True)
+        state: ReviewState = {
+            "iteration": 2,
+            "review_passes_completed": 2,
+            "review_files": [],
+            "combined_report": "",
+            "has_critical_or_major": False,
+            "workdir": str(tmp_path),
+            "diff_scope": DiffScope.UNSTAGED,
+            "branch": "",
+            "base_branch": "main",
+        }
+        fake_diff = "diff --git a/foo.py\n+new line"
+        review_content = "#### Critical\nNone\n\n#### Major\nNone\n\n#### Minor\nNone\n\n#### Enhancement\nNone\n"
+        combined_content = "#### Critical (validated)\nNone\n\n#### Major (validated)\nNone\n"
+
+        call_count = 0
+
+        async def mock_cursor_agent(prompt, model, workdir):
+            nonlocal call_count
+            call_count += 1
+            if model == "opus-4.6":
+                return combined_content
+            return review_content
+
+        with patch("review_loop.get_diff", return_value=fake_diff), \
+             patch("review_loop.run_cursor_agent", side_effect=mock_cursor_agent), \
+             patch("review_loop.load_code_review_rule", return_value=""):
+            result = await run_final_validation(state)
+            assert result["review_passes_completed"] == 3
+            # Check that final_validation files were created.
+            for _, filename in REVIEWER_MODELS:
+                assert (review_dir / f"final_validation_{filename}").exists()
+            assert (review_dir / "final_validation_combined.md").exists()
+
+    @pytest.mark.asyncio
+    async def test_final_validation_clean_diff_writes_clean_reports(self, tmp_path):
+        """When diff is empty, final_validation should write clean reports and skip combiner."""
+        review_dir = tmp_path / REVIEW_DIR_NAME
+        review_dir.mkdir(exist_ok=True)
+        state: ReviewState = {
+            "iteration": 1,
+            "review_passes_completed": 1,
+            "review_files": [],
+            "combined_report": "",
+            "has_critical_or_major": False,
+            "workdir": str(tmp_path),
+            "diff_scope": DiffScope.UNSTAGED,
+            "branch": "",
+            "base_branch": "main",
+        }
+        with patch("review_loop.get_diff", return_value=""), \
+             patch("review_loop.load_code_review_rule", return_value=""):
+            result = await run_final_validation(state)
+            assert result["has_critical_or_major"] is False
+            assert (review_dir / "final_validation_combined.md").exists()
+
+
+class TestBranchFetch:
+    def test_branch_warns_when_fetch_fails(self):
+        fetch_result = MagicMock(returncode=128, stderr="fatal: could not read from remote\n")
+        rev_parse_result = MagicMock(returncode=0, stdout="feature\n")
+        merge_base_result = MagicMock(returncode=0, stdout="abc123\n", stderr="")
+        diff_result = MagicMock(returncode=0, stdout="diff --git a/baz.py\n+line\n")
+        with patch("subprocess.run", side_effect=[fetch_result, rev_parse_result, merge_base_result, diff_result]) as mock_run, \
+             patch("review_loop.print") as mock_print:
+            result = get_diff("/tmp/repo", DiffScope.BRANCH, branch="feature", base_branch="main")
+            assert result == "diff --git a/baz.py\n+line"
+            mock_print.assert_called_once()
+            warning = mock_print.call_args[0][0]
+            assert "git fetch origin failed" in warning
+            mock_run.assert_any_call(
+                ["git", "merge-base", "origin/main", "origin/feature"],
+                cwd="/tmp/repo", capture_output=True, text=True,
+            )
