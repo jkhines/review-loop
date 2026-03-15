@@ -41,7 +41,7 @@ START
   |                                                END
 ```
 
-The loop runs up to 3 review-implement cycles (MAX_ITERATIONS). After
+The loop runs up to 15 review-implement cycles (MAX_ITERATIONS). After
 all implementer passes are exhausted, or as soon as a review pass finds
 no Critical/Major issues, a final validation review is run. This
 produces `final_validation_combined.md` so you always get a clean
