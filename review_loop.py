@@ -305,43 +305,15 @@ _KEYWORD_COUNT_RE = re.compile(
 )
 
 
-def has_critical_or_major_issues(report_text: str) -> bool:
-    # Primary detection: split on #### headers and check Critical/Major sections.
+def _parse_critical_major_lines(report_text: str) -> tuple[bool, list[str]]:
+    """Parse Critical/Major issue lines from a combined report, with fallback for non-standard formats.
+
+    Returns (found_issues, issue_lines) where found_issues is True when real issues exist
+    and issue_lines contains the raw text of each issue line.
+    """
+    # Primary: split on #### headers and collect Critical/Major body lines.
     sections = re.split(r"^####\s+", report_text, flags=re.MULTILINE)
     found_header = False
-    for section in sections:
-        lines = section.strip().splitlines()
-        if not lines:
-            continue
-        header = re.sub(r"\s*\(validated\)\s*$", "", lines[0].strip(), flags=re.IGNORECASE)
-        header = re.sub(r"[*_`]", "", header).lower()
-        if header not in ("critical", "major"):
-            continue
-        found_header = True
-        # Check each non-blank body line individually so that mixed content is handled correctly.
-        for line in lines[1:]:
-            stripped = line.strip()
-            if not stripped:
-                continue
-            stripped = _LIST_PREFIX_RE.sub("", stripped).strip()
-            stripped = re.sub(r"[*_`]", "", stripped).strip()
-            if stripped and not _NONE_RE.match(stripped):
-                return True
-
-    # Fallback: if the LLM did not use #### headers, scan for count patterns in any format.
-    if not found_header:
-        for pattern in (_ISSUE_COUNT_RE, _KEYWORD_COUNT_RE):
-            for match in pattern.finditer(report_text):
-                count = int(match.group(1))
-                if count > 0:
-                    return True
-
-    return False
-
-
-def _extract_resolved_summary(report_text: str, iteration: int) -> str:
-    """Extract Critical/Major issue text from a combined report for the resolved_issues log."""
-    sections = re.split(r"^####\s+", report_text, flags=re.MULTILINE)
     issue_lines: list[str] = []
     for section in sections:
         lines = section.strip().splitlines()
@@ -351,6 +323,7 @@ def _extract_resolved_summary(report_text: str, iteration: int) -> str:
         header = re.sub(r"[*_`]", "", header).lower()
         if header not in ("critical", "major"):
             continue
+        found_header = True
         for line in lines[1:]:
             stripped = line.strip()
             if not stripped:
@@ -359,7 +332,31 @@ def _extract_resolved_summary(report_text: str, iteration: int) -> str:
             stripped_clean = re.sub(r"[*_`]", "", stripped_clean).strip()
             if stripped_clean and not _NONE_RE.match(stripped_clean):
                 issue_lines.append(stripped)
-    if not issue_lines:
+
+    if found_header:
+        return bool(issue_lines), issue_lines
+
+    # Fallback: if the LLM did not use #### headers, scan for count patterns in any format.
+    for pattern in (_ISSUE_COUNT_RE, _KEYWORD_COUNT_RE):
+        for match in pattern.finditer(report_text):
+            count = int(match.group(1))
+            if count > 0:
+                # Cannot reliably extract individual lines from non-standard format;
+                # return the full report as context so the combiner has something to reference.
+                return True, [report_text.strip()]
+
+    return False, []
+
+
+def has_critical_or_major_issues(report_text: str) -> bool:
+    found, _ = _parse_critical_major_lines(report_text)
+    return found
+
+
+def _extract_resolved_summary(report_text: str, iteration: int) -> str:
+    """Extract Critical/Major issue text from a combined report for the resolved_issues log."""
+    found, issue_lines = _parse_critical_major_lines(report_text)
+    if not found or not issue_lines:
         return ""
     return f"Iteration {iteration} resolved:\n" + "\n".join(issue_lines)
 

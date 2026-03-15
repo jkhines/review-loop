@@ -617,6 +617,12 @@ class TestExtractResolvedSummary:
         summary = _extract_resolved_summary(report, 0)
         assert summary == ""
 
+    def test_extracts_from_nonstandard_format(self):
+        report = "**Major (2 validated):**\n1. Bug A\n2. Bug B\n"
+        summary = _extract_resolved_summary(report, 3)
+        assert "Iteration 3" in summary
+        assert "Bug A" in summary
+
 
 # --- should_implement / should_continue ---
 
