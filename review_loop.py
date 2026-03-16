@@ -397,7 +397,7 @@ async def _fan_out_reviewers(
         prompt = f"""{rule_content}
 
 You are performing a {context_label} code review. Review the following working tree diff.
-Output a Markdown file with exactly these four sections:
+Respond with Markdown containing exactly these four sections (do not create any files):
 
 #### Critical
 
