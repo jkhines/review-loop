@@ -30,6 +30,7 @@ FINAL_VALIDATION_PREFIX = "final_validation"
 BUNDLED_REVIEW_PROMPT = Path(__file__).parent / "prompts" / "code-review.md"
 CODE_REVIEW_RULE = Path.home() / ".cursor/commands/code-review.md"
 AGENT_TIMEOUT = 1800
+CURSOR_AGENT_MAX_RETRIES = 3
 
 REVIEWER_MODELS = [
     ("gpt-5.3-codex", "review_gpt5_codex.md"),
@@ -278,37 +279,49 @@ async def run_cursor_agent(prompt: str, model: str, workdir: str, read_only: boo
         args.extend(["--mode", "ask"])
     else:
         args.append("--force")
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            *args,
-            cwd=workdir,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-    except FileNotFoundError:
-        raise CursorAgentError("cursor-agent not found on PATH -- install the Cursor CLI")
-    try:
-        stdout, stderr = await asyncio.wait_for(
-            proc.communicate(input=prompt.encode()), timeout=AGENT_TIMEOUT
-        )
-    except asyncio.TimeoutError:
-        proc.kill()
-        await proc.wait()
-        raise CursorAgentError("cursor-agent timed out")
-    except asyncio.CancelledError:
-        if proc.returncode is None:
+    for attempt in range(1, CURSOR_AGENT_MAX_RETRIES + 1):
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *args,
+                cwd=workdir,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        except FileNotFoundError:
+            raise CursorAgentError("cursor-agent not found on PATH -- install the Cursor CLI")
+        try:
+            stdout, stderr = await asyncio.wait_for(
+                proc.communicate(input=prompt.encode()), timeout=AGENT_TIMEOUT
+            )
+        except asyncio.TimeoutError:
             proc.kill()
             await proc.wait()
-        raise
-    if proc.returncode != 0:
-        err_detail = stderr.decode().strip() if stderr else "no stderr output"
-        raise CursorAgentError(f"cursor-agent exited with code {proc.returncode}: {err_detail}")
-    output = stdout.decode().strip()
-    if not output:
-        err_detail = stderr.decode().strip() if stderr else "no stderr output"
-        raise CursorAgentError(f"cursor-agent produced empty output (exit 0): {err_detail}")
-    return output
+            raise CursorAgentError("cursor-agent timed out")
+        except asyncio.CancelledError:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+            raise
+        if proc.returncode != 0:
+            err_detail = stderr.decode().strip() if stderr else "no stderr output"
+            is_cli_config_rename_error = (
+                "ENOENT" in err_detail
+                and "cli-config.json.tmp" in err_detail
+                and "cli-config.json" in err_detail
+            )
+            if is_cli_config_rename_error and attempt < CURSOR_AGENT_MAX_RETRIES:
+                # Cursor CLI config writes can race across concurrent processes.
+                await asyncio.sleep(0.2 * attempt)
+                continue
+            raise CursorAgentError(f"cursor-agent exited with code {proc.returncode}: {err_detail}")
+        output = stdout.decode().strip()
+        if not output:
+            err_detail = stderr.decode().strip() if stderr else "no stderr output"
+            raise CursorAgentError(f"cursor-agent produced empty output (exit 0): {err_detail}")
+        return output
+
+    raise CursorAgentError("cursor-agent failed after retry attempts")
 
 
 _NONE_RE = re.compile(r"^(?:none\.?|n/a)$", re.IGNORECASE)

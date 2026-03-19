@@ -1226,6 +1226,24 @@ class TestRunCursorAgent:
             with pytest.raises(CursorAgentError, match="cursor-agent produced empty output"):
                 await run_cursor_agent("prompt", model="opus-4.6", workdir="/tmp")
 
+    @pytest.mark.asyncio
+    async def test_retries_transient_cli_config_rename_error(self):
+        transient_proc = AsyncMock()
+        transient_proc.communicate.return_value = (
+            b"",
+            b"Error: ENOENT: no such file or directory, rename '/home/user/.cursor/cli-config.json.tmp' -> '/home/user/.cursor/cli-config.json'",
+        )
+        transient_proc.returncode = 1
+
+        success_proc = AsyncMock()
+        success_proc.communicate.return_value = (b"#### Critical\nNone\n", b"")
+        success_proc.returncode = 0
+
+        with patch("asyncio.create_subprocess_exec", side_effect=[transient_proc, success_proc]) as mock_spawn:
+            result = await run_cursor_agent("prompt", model="opus-4.6", workdir="/tmp")
+            assert result == "#### Critical\nNone"
+            assert mock_spawn.call_count == 2
+
 
 # --- run_reviewers partial failure ---
 
