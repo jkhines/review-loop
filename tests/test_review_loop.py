@@ -25,11 +25,67 @@ from review_loop import (
     _get_empty_tree_sha,
     _clean_llm_scratch_files,
     BUNDLED_REVIEW_PROMPT,
+    COMBINER_MODEL,
+    IMPLEMENTER_MODEL,
     MAX_ITERATIONS,
     REVIEWER_MODELS,
     REVIEW_DIR_NAME,
     FINAL_VALIDATION_PREFIX,
 )
+
+
+# --- Model names ---
+
+
+class TestModelNames:
+    """Guard against model-name drift when the Cursor CLI updates its roster."""
+
+    VALID_MODELS = {
+        "gpt-5.3-codex", "gpt-5.3-codex-fast", "gpt-5.3-codex-low", "gpt-5.3-codex-low-fast",
+        "gpt-5.3-codex-high", "gpt-5.3-codex-high-fast", "gpt-5.3-codex-xhigh", "gpt-5.3-codex-xhigh-fast",
+        "gpt-5.3-codex-spark-preview-low", "gpt-5.3-codex-spark-preview",
+        "gpt-5.3-codex-spark-preview-high", "gpt-5.3-codex-spark-preview-xhigh",
+        "gpt-5.2-codex-low", "gpt-5.2-codex-low-fast", "gpt-5.2-codex", "gpt-5.2-codex-fast",
+        "gpt-5.2-codex-high", "gpt-5.2-codex-high-fast", "gpt-5.2-codex-xhigh", "gpt-5.2-codex-xhigh-fast",
+        "gpt-5.1-codex-max-low", "gpt-5.1-codex-max-low-fast", "gpt-5.1-codex-max-medium",
+        "gpt-5.1-codex-max-medium-fast", "gpt-5.1-codex-max-high", "gpt-5.1-codex-max-high-fast",
+        "gpt-5.1-codex-max-xhigh", "gpt-5.1-codex-max-xhigh-fast",
+        "gpt-5.1-codex-mini-low", "gpt-5.1-codex-mini", "gpt-5.1-codex-mini-high",
+        "gpt-5.4-low", "gpt-5.4-medium", "gpt-5.4-medium-fast", "gpt-5.4-high", "gpt-5.4-high-fast",
+        "gpt-5.4-xhigh", "gpt-5.4-xhigh-fast",
+        "gpt-5.4-mini-none", "gpt-5.4-mini-low", "gpt-5.4-mini-medium", "gpt-5.4-mini-high", "gpt-5.4-mini-xhigh",
+        "gpt-5.4-nano-none", "gpt-5.4-nano-low", "gpt-5.4-nano-medium", "gpt-5.4-nano-high", "gpt-5.4-nano-xhigh",
+        "gpt-5.2", "gpt-5.2-low", "gpt-5.2-low-fast", "gpt-5.2-fast",
+        "gpt-5.2-high", "gpt-5.2-high-fast", "gpt-5.2-xhigh", "gpt-5.2-xhigh-fast",
+        "gpt-5.1-low", "gpt-5.1", "gpt-5.1-high", "gpt-5-mini",
+        "claude-4.6-sonnet-medium", "claude-4.6-sonnet-medium-thinking",
+        "claude-4.6-opus-high", "claude-4.6-opus-high-thinking",
+        "claude-4.6-opus-max", "claude-4.6-opus-max-thinking",
+        "claude-4.5-opus-high", "claude-4.5-opus-high-thinking",
+        "claude-4.5-sonnet", "claude-4.5-sonnet-thinking",
+        "claude-4-sonnet", "claude-4-sonnet-1m", "claude-4-sonnet-thinking", "claude-4-sonnet-1m-thinking",
+        "gemini-3.1-pro", "gemini-3-pro", "gemini-3-flash",
+        "grok-4-20", "grok-4-20-thinking", "kimi-k2.5",
+        "auto", "composer-2-fast", "composer-2", "composer-1.5",
+    }
+
+    def test_reviewer_models_are_valid(self):
+        for model, _ in REVIEWER_MODELS:
+            assert model in self.VALID_MODELS, f"Reviewer model '{model}' not in known Cursor CLI model list"
+
+    def test_combiner_model_is_valid(self):
+        assert COMBINER_MODEL in self.VALID_MODELS, f"Combiner model '{COMBINER_MODEL}' not in known Cursor CLI model list"
+
+    def test_implementer_model_is_valid(self):
+        assert IMPLEMENTER_MODEL in self.VALID_MODELS, f"Implementer model '{IMPLEMENTER_MODEL}' not in known Cursor CLI model list"
+
+    def test_reviewer_filenames_are_unique(self):
+        filenames = [f for _, f in REVIEWER_MODELS]
+        assert len(filenames) == len(set(filenames)), "Reviewer output filenames must be unique"
+
+    def test_reviewer_models_are_unique(self):
+        models = [m for m, _ in REVIEWER_MODELS]
+        assert len(models) == len(set(models)), "Reviewer models must be unique"
 
 
 # --- DiffScope ---
@@ -1038,9 +1094,8 @@ class TestCombinerResolvedIssues:
         with patch("review_loop.run_cursor_agent", side_effect=mock_agent), \
              patch("review_loop.print") as mock_print:
             await run_combiner(state)
-            mock_print.assert_called_once()
-            warning = mock_print.call_args[0][0]
-            assert "still lacks #### headers" in warning
+            warnings = [c[0][0] for c in mock_print.call_args_list if "still lacks #### headers" in str(c)]
+            assert len(warnings) == 1
 
     @pytest.mark.asyncio
     async def test_reformatter_passes_read_only_true(self, tmp_path):
@@ -1401,7 +1456,7 @@ class TestFinalValidation:
         async def mock_cursor_agent(prompt, model, workdir, read_only=False):
             nonlocal call_count
             call_count += 1
-            if model == "opus-4.6":
+            if model == COMBINER_MODEL:
                 return combined_content
             return review_content
 

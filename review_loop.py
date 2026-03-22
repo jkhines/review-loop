@@ -35,10 +35,10 @@ CURSOR_AGENT_MAX_RETRIES = 3
 REVIEWER_MODELS = [
     ("gpt-5.3-codex", "review_gpt5_codex.md"),
     ("gemini-3.1-pro", "review_gemini.md"),
-    ("sonnet-4.6", "review_claude_sonnet.md"),
+    ("claude-4.6-sonnet-medium-thinking", "review_claude_sonnet.md"),
 ]
-COMBINER_MODEL = "opus-4.6"
-IMPLEMENTER_MODEL = "opus-4.6"
+COMBINER_MODEL = "claude-4.6-opus-high"
+IMPLEMENTER_MODEL = "claude-4.6-opus-high"
 
 
 # --- Types ---
@@ -543,6 +543,8 @@ async def run_reviewers(state: ReviewState) -> dict:
     workdir = state["workdir"]
     rule_content = load_code_review_rule()
 
+    print(f"[iteration {iteration}] Running reviewers ...", flush=True)
+
     diff = get_diff(
         workdir=workdir,
         scope=DiffScope(state["diff_scope"]),
@@ -590,7 +592,9 @@ async def run_combiner(state: ReviewState) -> dict:
     if not current_iter_files:
         raise RuntimeError(f"No review files found for iteration {iteration} (prefix '{iter_prefix}')")
 
-    return await _combine_reviews(
+    print(f"[iteration {iteration}] Consolidating reviews ...", flush=True)
+
+    result = await _combine_reviews(
         review_paths=current_iter_files,
         workdir=workdir,
         review_dir=review_dir,
@@ -600,11 +604,26 @@ async def run_combiner(state: ReviewState) -> dict:
         resolved_issues=state.get("resolved_issues", []),
     )
 
+    _, issue_lines = _parse_critical_major_lines(result["combined_report"])
+    if issue_lines:
+        print(f"[iteration {iteration}] Issues to fix:", flush=True)
+        for line in issue_lines:
+            # Strip leading list markers for a clean single-line summary.
+            clean = _LIST_PREFIX_RE.sub("", line.strip()).strip()
+            if clean:
+                print(f"  {clean}", flush=True)
+    else:
+        print(f"[iteration {iteration}] No Critical or Major issues found.", flush=True)
+
+    return result
+
 
 async def run_implementer(state: ReviewState) -> dict:
     workdir = state["workdir"]
     iteration = state["iteration"]
     report = state["combined_report"]
+
+    print(f"[iteration {iteration}] Applying fixes ...", flush=True)
 
     try:
         diff = get_diff(
@@ -644,6 +663,7 @@ Do not commit or stage changes -- leave them as unstaged working tree modificati
 
 async def run_final_validation(state: ReviewState) -> dict:
     """Final validation pass: reviewers + combiner with final_validation_ prefix."""
+    print("[final validation] Running final validation pass ...", flush=True)
     iteration = state["iteration"]
     workdir = state["workdir"]
     rule_content = load_code_review_rule()
