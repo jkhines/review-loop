@@ -1261,7 +1261,7 @@ class TestRunCursorAgent:
     async def test_raises_when_cursor_agent_not_found(self):
         with patch("asyncio.create_subprocess_exec", side_effect=FileNotFoundError):
             with pytest.raises(CursorAgentError, match="cursor-agent not found"):
-                await run_cursor_agent("prompt", model="opus-4.6", workdir="/tmp")
+                await run_cursor_agent("prompt", model="claude-4.6-opus-high-thinking", workdir="/tmp")
 
     @pytest.mark.asyncio
     async def test_raises_when_cursor_agent_returns_empty_stdout(self):
@@ -1270,7 +1270,7 @@ class TestRunCursorAgent:
         mock_proc.returncode = 0
         with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
             with pytest.raises(CursorAgentError, match="cursor-agent produced empty output"):
-                await run_cursor_agent("prompt", model="opus-4.6", workdir="/tmp")
+                await run_cursor_agent("prompt", model="claude-4.6-opus-high-thinking", workdir="/tmp")
 
     @pytest.mark.asyncio
     async def test_raises_when_cursor_agent_returns_whitespace_only_stdout(self):
@@ -1279,7 +1279,7 @@ class TestRunCursorAgent:
         mock_proc.returncode = 0
         with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
             with pytest.raises(CursorAgentError, match="cursor-agent produced empty output"):
-                await run_cursor_agent("prompt", model="opus-4.6", workdir="/tmp")
+                await run_cursor_agent("prompt", model="claude-4.6-opus-high-thinking", workdir="/tmp")
 
     @pytest.mark.asyncio
     async def test_retries_transient_cli_config_rename_error(self):
@@ -1295,7 +1295,7 @@ class TestRunCursorAgent:
         success_proc.returncode = 0
 
         with patch("asyncio.create_subprocess_exec", side_effect=[transient_proc, success_proc]) as mock_spawn:
-            result = await run_cursor_agent("prompt", model="opus-4.6", workdir="/tmp")
+            result = await run_cursor_agent("prompt", model="claude-4.6-opus-high-thinking", workdir="/tmp")
             assert result == "#### Critical\nNone"
             assert mock_spawn.call_count == 2
 
