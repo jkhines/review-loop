@@ -187,36 +187,9 @@ def get_diff(workdir: str, scope: DiffScope, branch: str = "", base_branch: str 
                 )
             merge_base = merge_base_result.stdout.strip()
             if iteration > 0:
-                # Diff merge-base against working tree so unstaged implementer fixes are visible.
-                branch_files_result = subprocess.run(
-                    ["git", "diff", "--name-only", merge_base, resolved_branch],
-                    cwd=workdir, capture_output=True, text=True,
-                )
-                branch_files = set(branch_files_result.stdout.strip().splitlines()) if branch_files_result.returncode == 0 else set()
-                # Include untracked files created by the implementer so new artifacts are visible to reviewers.
-                untracked_result = subprocess.run(
-                    ["git", "ls-files", "-z", "--others", "--exclude-standard"],
-                    cwd=workdir, capture_output=True, text=True,
-                )
-                untracked_files = {f for f in untracked_result.stdout.split("\0") if f and not f.endswith("/")}
-                branch_files = branch_files | untracked_files
-                wt_files_result = subprocess.run(
-                    ["git", "diff", "--name-only", merge_base],
-                    cwd=workdir, capture_output=True, text=True,
-                )
-                wt_files = set(wt_files_result.stdout.strip().splitlines()) if wt_files_result.returncode == 0 else set()
-                extra_files = wt_files - branch_files
-                if extra_files:
-                    print(
-                        f"WARNING: {len(extra_files)} file(s) in the working tree are outside the original branch diff "
-                        f"and will be excluded from the review: {', '.join(sorted(extra_files))}",
-                        file=sys.stderr,
-                    )
-                # Restrict diff to branch files + implementer-created files.
-                if branch_files:
-                    cmd = ["git", "diff", merge_base, "--"] + sorted(branch_files)
-                else:
-                    cmd = ["git", "diff", merge_base]
+                # Diff merge-base against working tree so all implementer fixes are visible,
+                # including fixes to files outside the original branch diff.
+                cmd = ["git", "diff", merge_base]
             else:
                 cmd = ["git", "diff", merge_base, resolved_branch]
         case DiffScope.FULL:
