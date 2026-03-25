@@ -448,8 +448,14 @@ async def _combine_reviews(
 
 Your tasks:
 
-1. For each Critical and Major issue raised by any reviewer, judge whether it is valid, a false positive, or a duplicate.
-2. Produce a single consolidated Markdown report using EXACTLY these section headers (do not rephrase or reformat them):
+1. Identify the core purpose of the branch from the diff -- the primary resource, feature, or integration the
+   branch exists to introduce. State it in one sentence at the top of your report as "**Branch intent:**".
+2. For each Critical and Major issue raised by any reviewer, judge whether it is valid, a false positive, or a duplicate.
+3. Apply the Advisory gate: if a finding's only recommended fix is to remove or replace the component that is the
+   branch's core purpose (identified in step 1), reclassify it as an Advisory item under Enhancement. A finding
+   qualifies as Critical or Major only if it is actionable within the current approach -- i.e., the fix improves
+   or hardens the existing implementation rather than abandoning it.
+4. Produce a single consolidated Markdown report using EXACTLY these section headers (do not rephrase or reformat them):
 
 #### Critical (validated)
 
@@ -461,9 +467,9 @@ Your tasks:
 
 #### Dismissed (issues you rejected and why)
 
-3. Under Critical and Major, only include issues you have validated as real.
-   If there are none, write "None" on the line immediately after the header.
-4. Do NOT use any other heading format. Every section MUST start with #### followed by the exact text shown above.
+5. Under Critical and Major, only include issues you have validated as real AND actionable within the branch's
+   current approach. If there are none, write "None" on the line immediately after the header.
+6. Do NOT use any other heading format. Every section MUST start with #### followed by the exact text shown above.
 {resolved_section}
 --- REVIEWS ---
 {combined_input}"""
@@ -617,6 +623,11 @@ async def run_implementer(state: ReviewState) -> dict:
 Apply ALL Critical and Major fixes from the report below to the codebase.
 Do not modify files unrelated to the listed issues.
 Do not commit or stage changes -- leave them as unstaged working tree modifications.
+
+HARD CONSTRAINT: Do NOT remove, replace, or fundamentally alter resources or components that constitute the
+primary purpose of the branch's changes. If the diff introduces a new resource, integration, or feature,
+that component must remain after your fixes. Your fixes must improve or harden the existing implementation,
+not abandon it. If a finding cannot be resolved without removing the core component, leave it unresolved.
 
 --- CURRENT DIFF ---
 {diff}

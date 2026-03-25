@@ -35,7 +35,12 @@ Assess against these criteria (mark N/A if not applicable to this change):
 | CI/CD | Pipeline integrity, dependency declarations, deployment strategy |
 | Code Quality | Consistent style, no hidden dependencies, tests and docs included |
 
-### 3. Format Issues
+### 3. Preserve Branch Intent
+Identify the core purpose of the branch from the diff (e.g., adding a new resource, introducing an integration, implementing a feature). Issues that recommend **replacing or removing** the fundamental approach -- rather than improving it -- must be labeled **Advisory** and placed under Enhancement, not Critical or Major. A finding is Advisory when the only fix is to abandon the approach the branch exists to implement.
+
+Critical and Major findings must be **actionable within the current approach**. For example, if the branch introduces an externally-imported certificate, "add lifecycle protections" is actionable; "import the certificate outside Terraform instead" is Advisory because it negates the branch's purpose.
+
+### 4. Format Issues
 For each issue:
 ```
 - File: `<path>:<line-range>`
