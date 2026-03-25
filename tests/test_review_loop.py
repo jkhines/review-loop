@@ -668,6 +668,27 @@ class TestHasCriticalOrMajorIssues:
         report = "**2 validated Major issues:**\n1. Bug A\n2. Bug B\n"
         assert has_critical_or_major_issues(report) is True
 
+    def test_prose_rationale_ignored_in_sections(self):
+        report = (
+            "#### Critical (validated)\n\n"
+            "None -- the single Major raised by GPT-5 Codex is valid as a defect but is more "
+            "accurately a Minor. Reclassified below.\n\n"
+            "#### Major (validated)\n\n"
+            "GPT-5 Codex raised two items at Major:\n"
+            "**Environment gate** -- Valid defect, but not Major. Reclassified to Minor.\n"
+            "**Paired-input guard** -- Valid defect, already reclassified to Minor in iter2.\n\n"
+            "#### Minor (consolidated)\n- Paired-input guard\n"
+        )
+        assert has_critical_or_major_issues(report) is False
+
+    def test_horizontal_rules_ignored_in_sections(self):
+        report = "#### Critical (validated)\n\nNone\n\n---\n\n#### Major (validated)\n\nNone\n\n---\n"
+        assert has_critical_or_major_issues(report) is False
+
+    def test_horizontal_rules_do_not_mask_real_issues(self):
+        report = "#### Critical (validated)\n\n---\n\n- SQL injection in auth.py\n\n#### Major (validated)\n\nNone\n"
+        assert has_critical_or_major_issues(report) is True
+
 
 # --- _extract_resolved_summary ---
 

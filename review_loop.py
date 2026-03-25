@@ -298,6 +298,7 @@ async def run_cursor_agent(prompt: str, model: str, workdir: str, read_only: boo
 
 
 _NONE_RE = re.compile(r"^(?:none\.?|n/a)$", re.IGNORECASE)
+_HLINE_RE = re.compile(r"^-{2,}$")
 _LIST_PREFIX_RE = re.compile(r"^(?:[-*+]|\d+[.)]) ")
 # Fallback patterns for when the LLM ignores #### header instructions.
 # Pattern A: "3 Major issues", "**1 Critical issue found:**", "2 validated Major issues".
@@ -333,9 +334,12 @@ def _parse_critical_major_lines(report_text: str) -> tuple[bool, list[str]]:
             stripped = line.strip()
             if not stripped:
                 continue
+            # Only list items count as issues in Critical/Major sections. Prose rationale is ignored.
+            if not _LIST_PREFIX_RE.match(stripped):
+                continue
             stripped_clean = _LIST_PREFIX_RE.sub("", stripped).strip()
             stripped_clean = re.sub(r"[*_`]", "", stripped_clean).strip()
-            if stripped_clean and not _NONE_RE.match(stripped_clean):
+            if stripped_clean and not _NONE_RE.match(stripped_clean) and not _HLINE_RE.match(stripped_clean):
                 issue_lines.append(stripped)
 
     if found_header:
@@ -468,7 +472,10 @@ Your tasks:
 #### Dismissed (issues you rejected and why)
 
 5. Under Critical and Major, only include issues you have validated as real AND actionable within the branch's
-   current approach. If there are none, write "None" on the line immediately after the header.
+   current approach. Each issue MUST be a bulleted list item starting with "- ".
+   If there are no validated issues for a section, write ONLY the word "None" on the line immediately after the
+   header. Do NOT add explanations, rationale, or reclassification notes under Critical or Major -- put those
+   under Dismissed instead.
 6. Do NOT use any other heading format. Every section MUST start with #### followed by the exact text shown above.
 {resolved_section}
 --- REVIEWS ---
