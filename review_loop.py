@@ -2,7 +2,7 @@
 
 Fans out three concurrent reviewers (GPT 5.3 Codex, Gemini 3.1 Pro, Claude
 Sonnet 4.6), combines and validates findings with Claude Opus 4.6, then
-applies fixes with Claude Opus 4.6.  Loops until no Critical or Major
+applies fixes with GPT 5.3 Codex.  Loops until no Critical or Major
 issues remain or MAX_ITERATIONS implementer passes are exhausted, then
 runs a final validation review pass.
 """
@@ -38,7 +38,7 @@ REVIEWER_MODELS = [
     ("claude-4.6-sonnet-medium-thinking", "review_claude_sonnet.md"),
 ]
 COMBINER_MODEL = "claude-4.6-opus-high"
-IMPLEMENTER_MODEL = "claude-4.6-opus-high"
+IMPLEMENTER_MODEL = "gpt-5.3-codex"
 
 
 # --- Types ---
