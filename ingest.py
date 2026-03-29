@@ -15,6 +15,10 @@ from pathlib import Path
 
 from review_loop import CursorAgentError, run_cursor_agent
 
+
+class RepoAccessError(Exception):
+    """Raised when one or more repositories are not accessible."""
+
 FINDINGS_DIR = Path(__file__).parent / "prompts" / "findings"
 DEFAULT_MODEL = "claude-4.6-sonnet-medium"
 MAX_COMMENTS_PER_DISTILLATION = 300
@@ -48,6 +52,25 @@ def _run_gh(args: list[str]) -> str:
     if result.returncode != 0:
         raise RuntimeError(f"gh {' '.join(args)} failed: {result.stderr.strip()}")
     return result.stdout
+
+
+def _check_repo_access(repos: list[str]) -> None:
+    """Verify the authenticated user can access each repository. Raises RepoAccessError on failure."""
+    failures: list[str] = []
+    for repo in repos:
+        try:
+            _run_gh(["api", f"repos/{repo}", "--method", "GET"])
+        except RuntimeError as e:
+            err = str(e)
+            if "SAML" in err:
+                failures.append(f"  {repo}: organization requires SAML SSO authorization for your token "
+                                f"(run 'gh auth refresh' and authorize the org at github.com)")
+            elif "404" in err:
+                failures.append(f"  {repo}: not found (check the name or your token's access permissions)")
+            else:
+                failures.append(f"  {repo}: {err}")
+    if failures:
+        raise RepoAccessError("Cannot access the following repositories:\n" + "\n".join(failures))
 
 
 def fetch_review_comments(username: str, repos: list[str] | None = None, since: str | None = None) -> dict[str, list[dict]]:
@@ -198,6 +221,9 @@ generated: {datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
 
 def run_ingestion(username: str, repos: list[str] | None = None, since: str | None = None, model: str = DEFAULT_MODEL) -> None:
     """Main ingestion pipeline: fetch, distill, write."""
+    if repos:
+        print(f"Verifying access to {len(repos)} repository(ies) ...", flush=True)
+        _check_repo_access(repos)
     print(f"Fetching review comments by {username} ...", flush=True)
     comments_by_repo = fetch_review_comments(username, repos=repos, since=since)
 
@@ -231,7 +257,7 @@ def main():
 
     try:
         run_ingestion(args.username, repos=args.repos, since=args.since, model=args.model)
-    except (RuntimeError, CursorAgentError) as e:
+    except (RuntimeError, CursorAgentError, RepoAccessError) as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
 

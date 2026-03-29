@@ -9,6 +9,8 @@ from ingest import (
     FINDINGS_DIR,
     MAX_CHARS_PER_BATCH,
     MAX_COMMENTS_PER_DISTILLATION,
+    RepoAccessError,
+    _check_repo_access,
     _discover_repos,
     _distill_comments_async,
     _fetch_repo_comments,
@@ -231,6 +233,43 @@ class TestRunIngestion:
         assert "Always validate" in output.read_text()
 
     def test_no_comments_prints_warning(self, capsys):
-        with patch("ingest.fetch_review_comments", return_value={}):
+        with patch("ingest._check_repo_access"), \
+             patch("ingest.fetch_review_comments", return_value={}):
             run_ingestion("nobody", repos=["acme/empty"])
         assert "No review comments found" in capsys.readouterr().err
+
+
+# --- _check_repo_access ---
+
+
+class TestCheckRepoAccess:
+    def test_accessible_repo_passes(self):
+        with patch("ingest._run_gh", return_value='{"full_name": "acme/app"}'):
+            _check_repo_access(["acme/app"])
+
+    def test_not_found_raises(self):
+        with patch("ingest._run_gh", side_effect=RuntimeError("gh api repos/acme/app failed: Not Found (HTTP 404)")):
+            with pytest.raises(RepoAccessError, match="acme/app"):
+                _check_repo_access(["acme/app"])
+
+    def test_saml_enforcement_raises(self):
+        with patch("ingest._run_gh", side_effect=RuntimeError("gh api repos/acme/app failed: Resource protected by organization SAML enforcement")):
+            with pytest.raises(RepoAccessError, match="SAML"):
+                _check_repo_access(["acme/app"])
+
+    def test_multiple_repos_reports_all_failures(self):
+        def side_effect(args):
+            repo = args[1]  # "repos/owner/name" -> extract from args
+            if "good" in repo:
+                return '{"full_name": "acme/good"}'
+            raise RuntimeError(f"gh api {repo} failed: Not Found (HTTP 404)")
+
+        with patch("ingest._run_gh", side_effect=side_effect):
+            with pytest.raises(RepoAccessError, match="acme/bad"):
+                _check_repo_access(["acme/good", "acme/bad"])
+
+    def test_run_ingestion_checks_access(self):
+        """run_ingestion should fail fast when repos are inaccessible."""
+        with patch("ingest._run_gh", side_effect=RuntimeError("Not Found (HTTP 404)")):
+            with pytest.raises(RepoAccessError):
+                run_ingestion("reviewer", repos=["acme/nope"])
