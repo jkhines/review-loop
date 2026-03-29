@@ -1,5 +1,6 @@
 """Unit tests for review_loop pure logic."""
 
+import subprocess
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -12,6 +13,7 @@ from review_loop import (
     get_diff,
     has_critical_or_major_issues,
     load_code_review_rule,
+    load_findings_for_repo,
     run_combiner,
     run_cursor_agent,
     run_implementer,
@@ -26,6 +28,7 @@ from review_loop import (
     _clean_llm_scratch_files,
     BUNDLED_REVIEW_PROMPT,
     COMBINER_MODEL,
+    FINDINGS_DIR,
     IMPLEMENTER_MODEL,
     MAX_ITERATIONS,
     REVIEWER_MODELS,
@@ -1644,3 +1647,153 @@ class TestRunReviewLoopNoClean:
             mock_graph.return_value = mock_compiled
             await run_review_loop(workdir=str(tmp_path), clean=True)
             assert not sentinel.exists(), "Existing artifact should be removed when clean=True"
+
+
+# --- load_findings_for_repo ---
+
+
+class TestLoadFindingsForRepo:
+    """Tests for the runtime findings loader."""
+
+    def _make_repo(self, tmp_path, remote_url):
+        """Create a git repo with the given remote URL."""
+        subprocess.run(["git", "init"], cwd=str(tmp_path), capture_output=True, check=True)
+        subprocess.run(["git", "remote", "add", "origin", remote_url], cwd=str(tmp_path), capture_output=True, check=True)
+        return str(tmp_path)
+
+    def test_loads_matching_findings_file(self, tmp_path):
+        workdir = self._make_repo(tmp_path, "git@github.com:acme/widget.git")
+        findings_dir = FINDINGS_DIR
+        findings_dir.mkdir(parents=True, exist_ok=True)
+        findings_file = findings_dir / "acme_widget.md"
+        findings_file.write_text("---\nname: acme widget findings\n---\n\n## Security\n- Validate redirects\n")
+        try:
+            result = load_findings_for_repo(workdir)
+            assert "Validate redirects" in result
+        finally:
+            findings_file.unlink(missing_ok=True)
+
+    def test_returns_empty_when_no_findings_file(self, tmp_path):
+        workdir = self._make_repo(tmp_path, "git@github.com:acme/nonexistent-repo.git")
+        result = load_findings_for_repo(workdir)
+        assert result == ""
+
+    def test_returns_empty_when_no_remote(self, tmp_path):
+        subprocess.run(["git", "init"], cwd=str(tmp_path), capture_output=True, check=True)
+        result = load_findings_for_repo(str(tmp_path))
+        assert result == ""
+
+    def test_handles_https_remote(self, tmp_path):
+        workdir = self._make_repo(tmp_path, "https://github.com/acme/widget.git")
+        findings_dir = FINDINGS_DIR
+        findings_dir.mkdir(parents=True, exist_ok=True)
+        findings_file = findings_dir / "acme_widget.md"
+        findings_file.write_text("## Correctness\n- Check edge cases\n")
+        try:
+            result = load_findings_for_repo(workdir)
+            assert "Check edge cases" in result
+        finally:
+            findings_file.unlink(missing_ok=True)
+
+    def test_handles_remote_without_dotgit_suffix(self, tmp_path):
+        workdir = self._make_repo(tmp_path, "https://github.com/acme/widget")
+        findings_dir = FINDINGS_DIR
+        findings_dir.mkdir(parents=True, exist_ok=True)
+        findings_file = findings_dir / "acme_widget.md"
+        findings_file.write_text("## Performance\n- Batch queries\n")
+        try:
+            result = load_findings_for_repo(workdir)
+            assert "Batch queries" in result
+        finally:
+            findings_file.unlink(missing_ok=True)
+
+    def test_strips_frontmatter(self, tmp_path):
+        workdir = self._make_repo(tmp_path, "git@github.com:acme/stripped.git")
+        findings_dir = FINDINGS_DIR
+        findings_dir.mkdir(parents=True, exist_ok=True)
+        findings_file = findings_dir / "acme_stripped.md"
+        findings_file.write_text("---\nname: test\ndescription: test findings\ntype: reference\n---\n\n## Security\n- Rule one\n")
+        try:
+            result = load_findings_for_repo(workdir)
+            assert result.startswith("## Security")
+            assert "name: test" not in result
+        finally:
+            findings_file.unlink(missing_ok=True)
+
+
+class TestFindingsInjectedIntoReviewerPrompt:
+    """Verify that findings content is appended to the reviewer prompt."""
+
+    @pytest.mark.asyncio
+    async def test_findings_appear_in_reviewer_prompt(self, tmp_path):
+        """When a findings file exists, its content should appear in the prompt sent to cursor-agent."""
+        # Set up a git repo with a remote matching a findings file.
+        subprocess.run(["git", "init"], cwd=str(tmp_path), capture_output=True, check=True)
+        subprocess.run(["git", "remote", "add", "origin", "git@github.com:testorg/testrepo.git"], cwd=str(tmp_path), capture_output=True, check=True)
+
+        findings_dir = FINDINGS_DIR
+        findings_dir.mkdir(parents=True, exist_ok=True)
+        findings_file = findings_dir / "testorg_testrepo.md"
+        findings_file.write_text("## Known Anti-Patterns\n- Never use eval()\n")
+
+        review_dir = tmp_path / REVIEW_DIR_NAME
+        review_dir.mkdir()
+
+        captured_prompts = []
+
+        async def fake_cursor_agent(prompt, model, workdir, read_only=False):
+            captured_prompts.append(prompt)
+            return "#### Critical\nNone\n\n#### Major\nNone\n\n#### Minor\nNone\n\n#### Enhancement\nNone\n"
+
+        try:
+            with patch("review_loop.run_cursor_agent", side_effect=fake_cursor_agent), \
+                 patch("review_loop.get_diff", return_value="diff --git a/foo.py\n+print('hello')"):
+                state: ReviewState = {
+                    "iteration": 0,
+                    "review_passes_completed": 0,
+                    "review_files": [],
+                    "resolved_issues": [],
+                    "combined_report": "",
+                    "has_critical_or_major": False,
+                    "ran_final_validation": False,
+                    "workdir": str(tmp_path),
+                    "diff_scope": "unstaged",
+                    "branch": "",
+                    "base_branch": "main",
+                }
+                await run_reviewers(state)
+                assert len(captured_prompts) == len(REVIEWER_MODELS)
+                for prompt in captured_prompts:
+                    assert "Never use eval()" in prompt
+        finally:
+            findings_file.unlink(missing_ok=True)
+
+    @pytest.mark.asyncio
+    async def test_no_findings_still_works(self, tmp_path):
+        """When no findings file exists, reviewers should still run normally."""
+        subprocess.run(["git", "init"], cwd=str(tmp_path), capture_output=True, check=True)
+        subprocess.run(["git", "remote", "add", "origin", "git@github.com:testorg/nope.git"], cwd=str(tmp_path), capture_output=True, check=True)
+
+        review_dir = tmp_path / REVIEW_DIR_NAME
+        review_dir.mkdir()
+
+        async def fake_cursor_agent(prompt, model, workdir, read_only=False):
+            return "#### Critical\nNone\n\n#### Major\nNone\n\n#### Minor\nNone\n\n#### Enhancement\nNone\n"
+
+        with patch("review_loop.run_cursor_agent", side_effect=fake_cursor_agent), \
+             patch("review_loop.get_diff", return_value="diff --git a/foo.py\n+print('hello')"):
+            state: ReviewState = {
+                "iteration": 0,
+                "review_passes_completed": 0,
+                "review_files": [],
+                "resolved_issues": [],
+                "combined_report": "",
+                "has_critical_or_major": False,
+                "ran_final_validation": False,
+                "workdir": str(tmp_path),
+                "diff_scope": "unstaged",
+                "branch": "",
+                "base_branch": "main",
+            }
+            result = await run_reviewers(state)
+            assert len(result["review_files"]) == len(REVIEWER_MODELS)

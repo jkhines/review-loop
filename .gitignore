@@ -4,3 +4,4 @@ __pycache__/
 *.pdf
 .pytest_cache/
 
+prompts/findings/*.md

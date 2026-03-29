@@ -28,6 +28,7 @@ MAX_ITERATIONS = 8
 REVIEW_DIR_NAME = ".code-review"
 FINAL_VALIDATION_PREFIX = "final_validation"
 BUNDLED_REVIEW_PROMPT = Path(__file__).parent / "prompts" / "code-review.md"
+FINDINGS_DIR = Path(__file__).parent / "prompts" / "findings"
 CODE_REVIEW_RULE = Path.home() / ".cursor/commands/code-review.md"
 AGENT_TIMEOUT = 1800
 CURSOR_AGENT_MAX_RETRIES = 3
@@ -87,6 +88,43 @@ def load_code_review_rule() -> str:
     if CODE_REVIEW_RULE.exists():
         return CODE_REVIEW_RULE.read_text().strip()
     return ""
+
+
+_FRONTMATTER_RE = re.compile(r"\A---\s*\n.*?\n---\s*\n", re.DOTALL)
+
+
+def _repo_slug_from_remote(workdir: str) -> str:
+    """Extract 'owner_repo' slug from the git origin remote URL, or return '' on failure."""
+    result = subprocess.run(
+        ["git", "remote", "get-url", "origin"], cwd=workdir, capture_output=True, text=True,
+    )
+    if result.returncode != 0:
+        return ""
+    url = result.stdout.strip()
+    # SSH: git@github.com:owner/repo.git  HTTPS: https://github.com/owner/repo.git
+    url = url.removesuffix(".git")
+    if ":" in url and "@" in url:
+        path = url.rsplit(":", 1)[-1]
+    else:
+        path = "/".join(url.split("/")[-2:])
+    parts = path.split("/")
+    if len(parts) < 2:
+        return ""
+    return f"{parts[-2]}_{parts[-1]}"
+
+
+def load_findings_for_repo(workdir: str) -> str:
+    """Load the distilled findings file for the current repository, if one exists."""
+    slug = _repo_slug_from_remote(workdir)
+    if not slug:
+        return ""
+    findings_file = FINDINGS_DIR / f"{slug}.md"
+    if not findings_file.exists():
+        return ""
+    content = findings_file.read_text().strip()
+    # Strip YAML frontmatter if present.
+    content = _FRONTMATTER_RE.sub("", content).strip()
+    return content
 
 
 def _resolve_branch_ref(name: str, workdir: str, head_branch: str = "") -> str:
@@ -380,8 +418,20 @@ async def _fan_out_reviewers(
     review_dir: Path,
     file_prefix: str,
     context_label: str,
+    findings_content: str = "",
 ) -> list[str]:
     """Fan out review prompts to all REVIEWER_MODELS and return paths of successful reviews."""
+
+    findings_section = ""
+    if findings_content:
+        findings_section = f"""
+--- KNOWN ANTI-PATTERNS (from past reviews) ---
+Apply these as additional review criteria. Flag any match as at least Minor severity unless the impact warrants higher.
+
+{findings_content}
+--- END KNOWN ANTI-PATTERNS ---
+
+"""
 
     async def review_with_model(model: str, filename: str) -> str | None:
         prompt = f"""{rule_content}
@@ -398,7 +448,7 @@ Respond with Markdown containing exactly these four sections (do not create any 
 #### Enhancement
 
 If a section has no items, write "None" under it. Be specific and actionable.
-
+{findings_section}
 --- DIFF ---
 {diff}"""
         output_path = review_dir / f"{file_prefix}{filename}"
@@ -528,6 +578,7 @@ async def run_reviewers(state: ReviewState) -> dict:
     iteration = state["iteration"]
     workdir = state["workdir"]
     rule_content = load_code_review_rule()
+    findings_content = load_findings_for_repo(workdir)
 
     print(f"[iteration {iteration}] Running reviewers ...", flush=True)
 
@@ -559,6 +610,7 @@ async def run_reviewers(state: ReviewState) -> dict:
         review_dir=review_dir,
         file_prefix=f"iter{iteration}_",
         context_label=f"iteration {iteration}",
+        findings_content=findings_content,
     )
 
     if not paths:
@@ -658,6 +710,7 @@ async def run_final_validation(state: ReviewState) -> dict:
     iteration = state["iteration"]
     workdir = state["workdir"]
     rule_content = load_code_review_rule()
+    findings_content = load_findings_for_repo(workdir)
     review_dir = Path(workdir) / REVIEW_DIR_NAME
     review_dir.mkdir(exist_ok=True)
 
@@ -691,6 +744,7 @@ async def run_final_validation(state: ReviewState) -> dict:
         review_dir=review_dir,
         file_prefix=f"{prefix}_",
         context_label="final validation",
+        findings_content=findings_content,
     )
 
     if not paths:
