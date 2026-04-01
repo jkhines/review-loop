@@ -142,6 +142,7 @@ async def fetch_unblocked_context(repo_slug: str, changed_files: list[str]) -> s
     """
     token = os.environ.get("UNBLOCKED_API_TOKEN", "")
     if not token:
+        print("WARNING: UNBLOCKED_API_TOKEN is not set, skipping Unblocked context enrichment.", file=sys.stderr)
         return ""
 
     question_id = str(uuid.uuid4())
