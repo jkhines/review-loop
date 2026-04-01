@@ -15,6 +15,9 @@ dev = ["pytest>=8", "pytest-asyncio>=0.25"]
 review-loop = "review_loop:main"
 ingest = "ingest:main"
 
+[tool.uv]
+constraint-dependencies = ["pygments>=2.20.0"]
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
