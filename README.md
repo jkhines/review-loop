@@ -75,7 +75,8 @@ so you can trace what happened at every step.
   past PR discussions, Slack threads, Jira constraints, etc.) that is
   invisible in the diff. The context is injected into reviewer prompts
   alongside the anti-pattern findings. If the token is not set or the
-  API is unreachable, the review proceeds without it.
+  API is unreachable, the review proceeds without it. Pass
+  `--no-unblocked` to skip for private repos.
 
 
 ## Installation
@@ -136,6 +137,11 @@ review-loop . branch feature/auth develop
 | 2        | scope       | `unstaged`   | `unstaged`, `staged`, `full`, or `branch` |
 | 3        | branch      | (empty)      | Branch name (required when scope=branch) |
 | 4        | base_branch | `main`       | Base branch for comparison               |
+
+| Flag             | Description                                  |
+|------------------|----------------------------------------------|
+| `--no-clean`     | Preserve `.code-review/` artifacts from previous runs |
+| `--no-unblocked` | Skip Unblocked API context enrichment        |
 
 
 ## Output

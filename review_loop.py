@@ -74,6 +74,7 @@ class ReviewState(TypedDict):
     diff_scope: DiffScope
     branch: str
     base_branch: str
+    skip_unblocked: bool
 
 
 # --- Helpers ---
@@ -685,9 +686,12 @@ async def run_reviewers(state: ReviewState) -> dict:
         return {"review_files": paths}
 
     # Fetch organizational context from Unblocked (non-blocking on failure).
-    repo_slug = _repo_slug_from_remote(workdir)
-    changed_files = re.findall(r"^diff --git a/(.+?) b/", diff, re.MULTILINE)
-    unblocked_context = await fetch_unblocked_context(repo_slug, changed_files)
+    if state.get("skip_unblocked"):
+        unblocked_context = ""
+    else:
+        repo_slug = _repo_slug_from_remote(workdir)
+        changed_files = re.findall(r"^diff --git a/(.+?) b/", diff, re.MULTILINE)
+        unblocked_context = await fetch_unblocked_context(repo_slug, changed_files)
 
     paths = await _fan_out_reviewers(
         diff=diff,
@@ -825,9 +829,12 @@ async def run_final_validation(state: ReviewState) -> dict:
         }
 
     # Fetch organizational context from Unblocked (non-blocking on failure).
-    repo_slug = _repo_slug_from_remote(workdir)
-    changed_files = re.findall(r"^diff --git a/(.+?) b/", diff, re.MULTILINE)
-    unblocked_context = await fetch_unblocked_context(repo_slug, changed_files)
+    if state.get("skip_unblocked"):
+        unblocked_context = ""
+    else:
+        repo_slug = _repo_slug_from_remote(workdir)
+        changed_files = re.findall(r"^diff --git a/(.+?) b/", diff, re.MULTILINE)
+        unblocked_context = await fetch_unblocked_context(repo_slug, changed_files)
 
     paths = await _fan_out_reviewers(
         diff=diff,
@@ -943,6 +950,7 @@ async def run_review_loop(
     branch: str = "",
     base_branch: str = "main",
     clean: bool = True,
+    skip_unblocked: bool = False,
 ) -> None:
     graph = build_graph()
     resolved = str(Path(workdir).resolve())
@@ -971,6 +979,7 @@ async def run_review_loop(
             "diff_scope": diff_scope,
             "branch": branch,
             "base_branch": base_branch,
+            "skip_unblocked": skip_unblocked,
         },
         config=config,
     )
@@ -1012,13 +1021,14 @@ def main():
     parser.add_argument("branch", nargs="?", default="", help="Branch name (required when scope=branch)")
     parser.add_argument("base_branch", nargs="?", default="main", help="Base branch for comparison (default: main)")
     parser.add_argument("--no-clean", action="store_true", help="Preserve .code-review/ artifacts from previous runs")
+    parser.add_argument("--no-unblocked", action="store_true", help="Skip Unblocked API context enrichment")
     args = parser.parse_args()
 
     if args.scope == DiffScope.BRANCH and not args.branch:
         parser.error("branch name is required when scope is 'branch'")
 
     try:
-        asyncio.run(run_review_loop(args.workdir, args.scope, args.branch, args.base_branch, clean=not args.no_clean))
+        asyncio.run(run_review_loop(args.workdir, args.scope, args.branch, args.base_branch, clean=not args.no_clean, skip_unblocked=args.no_unblocked))
     except (ValueError, RuntimeError, CursorAgentError) as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)

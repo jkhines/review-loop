@@ -1802,6 +1802,7 @@ class TestFindingsInjectedIntoReviewerPrompt:
                 "diff_scope": "unstaged",
                 "branch": "",
                 "base_branch": "main",
+                "skip_unblocked": False,
             }
             result = await run_reviewers(state)
             assert len(result["review_files"]) == len(REVIEWER_MODELS)
@@ -1965,3 +1966,39 @@ class TestContextArtifact:
 
         context_file = review_dir / "iter0_context.md"
         assert not context_file.exists()
+
+
+# --- skip_unblocked flag ---
+
+
+class TestSkipUnblocked:
+    @pytest.mark.asyncio
+    async def test_skip_unblocked_prevents_api_call(self, tmp_path):
+        subprocess.run(["git", "init"], cwd=str(tmp_path), capture_output=True, check=True)
+        subprocess.run(["git", "remote", "add", "origin", "git@github.com:testorg/nope.git"], cwd=str(tmp_path), capture_output=True, check=True)
+
+        review_dir = tmp_path / REVIEW_DIR_NAME
+        review_dir.mkdir()
+
+        async def fake_cursor_agent(prompt, model, workdir, read_only=False):
+            return "#### Critical\nNone\n\n#### Major\nNone\n\n#### Minor\nNone\n\n#### Enhancement\nNone\n"
+
+        with patch("review_loop.run_cursor_agent", side_effect=fake_cursor_agent), \
+             patch("review_loop.get_diff", return_value="diff --git a/foo.py\n+print('hello')"), \
+             patch("review_loop.fetch_unblocked_context") as mock_fetch:
+            state: ReviewState = {
+                "iteration": 0,
+                "review_passes_completed": 0,
+                "review_files": [],
+                "resolved_issues": [],
+                "combined_report": "",
+                "has_critical_or_major": False,
+                "ran_final_validation": False,
+                "workdir": str(tmp_path),
+                "diff_scope": "unstaged",
+                "branch": "",
+                "base_branch": "main",
+                "skip_unblocked": True,
+            }
+            await run_reviewers(state)
+            mock_fetch.assert_not_called()
