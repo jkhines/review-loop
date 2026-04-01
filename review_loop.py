@@ -36,7 +36,7 @@ FINDINGS_DIR = Path(__file__).parent / "prompts" / "findings"
 CODE_REVIEW_RULE = Path.home() / ".cursor/commands/code-review.md"
 AGENT_TIMEOUT = 1800
 CURSOR_AGENT_MAX_RETRIES = 3
-UNBLOCKED_API_BASE = "https://api.getunblocked.com/api/v1"
+UNBLOCKED_API_BASE = "https://getunblocked.com/api/v1"
 UNBLOCKED_POLL_BACKOFFS = [1, 2, 4, 8, 16]
 
 REVIEWER_MODELS = [
