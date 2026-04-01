@@ -1749,7 +1749,8 @@ class TestFindingsInjectedIntoReviewerPrompt:
 
         try:
             with patch("review_loop.run_cursor_agent", side_effect=fake_cursor_agent), \
-                 patch("review_loop.get_diff", return_value="diff --git a/foo.py\n+print('hello')"):
+                 patch("review_loop.get_diff", return_value="diff --git a/foo.py\n+print('hello')"), \
+                 patch("review_loop.fetch_unblocked_context", return_value=""):
                 state: ReviewState = {
                     "iteration": 0,
                     "review_passes_completed": 0,
@@ -1767,6 +1768,10 @@ class TestFindingsInjectedIntoReviewerPrompt:
                 assert len(captured_prompts) == len(REVIEWER_MODELS)
                 for prompt in captured_prompts:
                     assert "Never use eval()" in prompt
+                # Context artifact should be written with findings content.
+                context_file = tmp_path / REVIEW_DIR_NAME / "iter0_context.md"
+                assert context_file.exists()
+                assert "Never use eval()" in context_file.read_text()
         finally:
             findings_file.unlink(missing_ok=True)
 
@@ -1900,3 +1905,63 @@ class TestFetchUnblockedContext:
              patch("review_loop.asyncio.sleep", new_callable=AsyncMock):
             result = await fetch_unblocked_context("owner_repo", ["foo.py"])
             assert result == "Found after polling."
+
+
+# --- Context artifact ---
+
+
+class TestContextArtifact:
+    """Verify that injected context (findings + Unblocked) is saved to a *_context.md file."""
+
+    @pytest.mark.asyncio
+    async def test_context_file_contains_both_sources(self, tmp_path):
+        from review_loop import _fan_out_reviewers
+
+        review_dir = tmp_path / REVIEW_DIR_NAME
+        review_dir.mkdir()
+
+        async def fake_cursor_agent(prompt, model, workdir, read_only=False):
+            return "#### Critical\nNone\n\n#### Major\nNone\n\n#### Minor\nNone\n\n#### Enhancement\nNone\n"
+
+        with patch("review_loop.run_cursor_agent", side_effect=fake_cursor_agent):
+            await _fan_out_reviewers(
+                diff="diff --git a/foo.py\n+print('hello')",
+                rule_content="Review this.",
+                workdir=str(tmp_path),
+                review_dir=review_dir,
+                file_prefix="iter0_",
+                context_label="iteration 0",
+                findings_content="- Never use eval()",
+                unblocked_context="Use snake_case per team standard.",
+            )
+
+        context_file = review_dir / "iter0_context.md"
+        assert context_file.exists()
+        content = context_file.read_text()
+        assert "KNOWN ANTI-PATTERNS" in content
+        assert "Never use eval()" in content
+        assert "ORGANIZATIONAL CONTEXT" in content
+        assert "Use snake_case per team standard." in content
+
+    @pytest.mark.asyncio
+    async def test_no_context_file_when_both_empty(self, tmp_path):
+        from review_loop import _fan_out_reviewers
+
+        review_dir = tmp_path / REVIEW_DIR_NAME
+        review_dir.mkdir()
+
+        async def fake_cursor_agent(prompt, model, workdir, read_only=False):
+            return "#### Critical\nNone\n\n#### Major\nNone\n\n#### Minor\nNone\n\n#### Enhancement\nNone\n"
+
+        with patch("review_loop.run_cursor_agent", side_effect=fake_cursor_agent):
+            await _fan_out_reviewers(
+                diff="diff --git a/foo.py\n+print('hello')",
+                rule_content="Review this.",
+                workdir=str(tmp_path),
+                review_dir=review_dir,
+                file_prefix="iter0_",
+                context_label="iteration 0",
+            )
+
+        context_file = review_dir / "iter0_context.md"
+        assert not context_file.exists()

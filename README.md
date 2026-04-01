@@ -66,8 +66,16 @@ so you can trace what happened at every step.
   installed and authenticated
 - A Cursor subscription with access to the models used (GPT 5.3 Codex,
   Gemini 3.1 Pro, Claude Sonnet 4.6, Claude Opus 4.6)
-- A `/code-review` Cursor command at `~/.cursor/commands/code-review.md`
-  (the tool prepends its content to every reviewer prompt)
+
+### Optional
+
+- **`UNBLOCKED_API_TOKEN`** -- When set, the tool queries the
+  [Unblocked](https://getunblocked.com) Answers API before each review
+  pass to surface organizational context (team standards from Confluence,
+  past PR discussions, Slack threads, Jira constraints, etc.) that is
+  invisible in the diff. The context is injected into reviewer prompts
+  alongside the anti-pattern findings. If the token is not set or the
+  API is unreachable, the review proceeds without it.
 
 
 ## Installation
@@ -136,20 +144,28 @@ All artifacts are written to `.code-review/` in the working directory:
 
 ```
 .code-review/
+  iter0_context.md                     # Injected context (findings + Unblocked)
   iter0_review_gpt5_codex.md           # GPT 5.3 Codex review
   iter0_review_gemini.md               # Gemini 3.1 Pro review
   iter0_review_claude_sonnet.md        # Claude Sonnet 4.6 review
   iter0_combined.md                    # Consolidated + validated report
+  iter1_context.md                     # Context for second pass
   iter1_review_gpt5_codex.md           # Second-pass reviews (if needed)
   iter1_review_gemini.md
   iter1_review_claude_sonnet.md
   iter1_combined.md
   ...
+  final_validation_context.md              # Context for final validation
   final_validation_review_gpt5_codex.md    # Final validation reviews
   final_validation_review_gemini.md
   final_validation_review_claude_sonnet.md
   final_validation_combined.md             # Final consolidated assessment
 ```
+
+The `*_context.md` files capture the anti-pattern findings and Unblocked
+organizational context that were injected into reviewer prompts for that
+pass. These files are only written when at least one context source
+produced content.
 
 After the loop finishes, run `git diff HEAD` to see all changes the
 implementer made.
@@ -164,9 +180,10 @@ Constants at the top of `review_loop.py`:
 | `MAX_ITERATIONS`   | `8`                                          | Number of implementer passes before final validation |
 | `AGENT_TIMEOUT`    | `1800`                                       | Seconds before killing a cursor-agent call |
 | `REVIEWER_MODELS`  | GPT 5.3 Codex, Gemini 3.1 Pro, Claude Sonnet 4.6 | Models used for concurrent review    |
-| `COMBINER_MODEL`   | `opus-4.6`                                   | Model that validates and consolidates      |
-| `IMPLEMENTER_MODEL`| `opus-4.6`                                   | Model that applies fixes                   |
-| `CODE_REVIEW_RULE` | `~/.cursor/commands/code-review.md`          | Path to your Cursor review command         |
+| `COMBINER_MODEL`   | `claude-4.6-opus-high`                       | Model that validates and consolidates      |
+| `IMPLEMENTER_MODEL`| `gpt-5.3-codex`                              | Model that applies fixes                   |
+| `CODE_REVIEW_RULE` | `~/.cursor/commands/code-review.md`          | Fallback path for review command (bundled prompt preferred) |
+| `UNBLOCKED_API_BASE` | `https://api.getunblocked.com/api/v1`      | Unblocked Answers API base URL             |
 
 To change the reviewer models or add more, edit the `REVIEWER_MODELS` list.
 Each entry is a `(model_string, output_filename)` tuple. Run

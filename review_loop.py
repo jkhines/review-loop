@@ -509,6 +509,11 @@ Flag deviations from documented team standards or conventions as at least Minor 
 
 """
 
+    # Save injected context sections as a debug artifact.
+    if findings_section or unblocked_section:
+        context_path = review_dir / f"{file_prefix}context.md"
+        context_path.write_text(f"{findings_section}{unblocked_section}".strip() + "\n")
+
     async def review_with_model(model: str, filename: str) -> str | None:
         prompt = f"""{rule_content}
 
