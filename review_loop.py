@@ -37,7 +37,9 @@ CODE_REVIEW_RULE = Path.home() / ".cursor/commands/code-review.md"
 AGENT_TIMEOUT = 1800
 CURSOR_AGENT_MAX_RETRIES = 3
 UNBLOCKED_API_BASE = "https://getunblocked.com/api/v1"
-UNBLOCKED_POLL_BACKOFFS = [1, 2, 4, 8, 16]
+UNBLOCKED_POLL_TIMEOUT = 300
+UNBLOCKED_POLL_INITIAL = 1
+UNBLOCKED_POLL_MAX_INTERVAL = 30
 
 REVIEWER_MODELS = [
     ("gpt-5.3-codex", "review_gpt5_codex.md"),
@@ -171,11 +173,15 @@ async def fetch_unblocked_context(repo_slug: str, changed_files: list[str]) -> s
         print(f"WARNING: Unblocked API request failed ({exc}), skipping context enrichment.", file=sys.stderr)
         return ""
 
-    for delay in UNBLOCKED_POLL_BACKOFFS:
+    elapsed = 0.0
+    delay = UNBLOCKED_POLL_INITIAL
+    while elapsed < UNBLOCKED_POLL_TIMEOUT:
         await asyncio.sleep(delay)
+        elapsed += delay
         try:
             resp = await asyncio.to_thread(requests.get, url, headers=headers, timeout=15)
             if resp.status_code != 200:
+                delay = min(delay * 2, UNBLOCKED_POLL_MAX_INTERVAL)
                 continue
             data = resp.json()
             if data.get("state") == "complete":
@@ -186,7 +192,8 @@ async def fetch_unblocked_context(repo_slug: str, changed_files: list[str]) -> s
                     answer += f"\n\nReferences:\n{ref_lines}"
                 return answer
         except Exception:
-            continue
+            pass
+        delay = min(delay * 2, UNBLOCKED_POLL_MAX_INTERVAL)
 
     print("WARNING: Unblocked API answer did not complete in time, skipping context enrichment.", file=sys.stderr)
     return ""
