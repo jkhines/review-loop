@@ -35,6 +35,8 @@ Assess against these criteria (mark N/A if not applicable to this change):
 | CI/CD | Pipeline integrity, dependency declarations, deployment strategy |
 | Code Quality | Consistent style, no hidden dependencies, tests and docs included |
 
+If an **ORGANIZATIONAL CONTEXT** section is provided, treat it as authoritative team-specific guidance. Prefer organizational conventions over generic best practices when they conflict. Flag deviations from documented team standards as at least Minor.
+
 ### 3. Preserve Branch Intent
 Identify the core purpose of the branch from the diff (e.g., adding a new resource, introducing an integration, implementing a feature). Issues that recommend **replacing or removing** the fundamental approach -- rather than improving it -- must be labeled **Advisory** and placed under Enhancement, not Critical or Major. A finding is Advisory when the only fix is to abandon the approach the branch exists to implement.
 

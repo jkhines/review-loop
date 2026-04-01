@@ -11,13 +11,17 @@ import argparse
 import asyncio
 import hashlib
 import operator
+import os
 import re
 import shutil
 import subprocess
 import sys
+import uuid
 from enum import Enum
 from pathlib import Path
 from typing import Annotated, TypedDict
+
+import requests
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import StateGraph, START, END
 
@@ -32,6 +36,8 @@ FINDINGS_DIR = Path(__file__).parent / "prompts" / "findings"
 CODE_REVIEW_RULE = Path.home() / ".cursor/commands/code-review.md"
 AGENT_TIMEOUT = 1800
 CURSOR_AGENT_MAX_RETRIES = 3
+UNBLOCKED_API_BASE = "https://api.getunblocked.com/api/v1"
+UNBLOCKED_POLL_BACKOFFS = [1, 2, 4, 8, 16]
 
 REVIEWER_MODELS = [
     ("gpt-5.3-codex", "review_gpt5_codex.md"),
@@ -125,6 +131,63 @@ def load_findings_for_repo(workdir: str) -> str:
     # Strip YAML frontmatter if present.
     content = _FRONTMATTER_RE.sub("", content).strip()
     return content
+
+
+async def fetch_unblocked_context(repo_slug: str, changed_files: list[str]) -> str:
+    """Ask the Unblocked Answers API for organizational context relevant to a code review.
+
+    Returns the answer text (Markdown) on success, or an empty string if the token is
+    not configured, the API is unreachable, or the answer does not complete in time.
+    """
+    token = os.environ.get("UNBLOCKED_API_TOKEN", "")
+    if not token:
+        return ""
+
+    question_id = str(uuid.uuid4())
+    file_list = "\n".join(changed_files[:50])
+    question = (
+        f"For the repository {repo_slug} and the following changed files:\n"
+        f"{file_list}\n\n"
+        "Surface context that a diff-based code review would miss:\n"
+        "- Team standards or conventions documented in Confluence or wikis\n"
+        "- Relevant past PR discussions, reviewer feedback, or decisions\n"
+        "- Related Slack or Teams threads about these modules or patterns\n"
+        "- Known issues, tickets, or constraints from Jira or Linear\n"
+        "- Architectural decisions or design rationale from any source\n\n"
+        "Focus on what reviewers need to know that is NOT visible in the diff itself."
+    )
+
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+    url = f"{UNBLOCKED_API_BASE}/answers/{question_id}"
+
+    try:
+        resp = await asyncio.to_thread(requests.put, url, json={"question": question}, headers=headers, timeout=15)
+        if resp.status_code != 204:
+            print(f"WARNING: Unblocked API PUT returned {resp.status_code}, skipping context enrichment.", file=sys.stderr)
+            return ""
+    except Exception as exc:
+        print(f"WARNING: Unblocked API request failed ({exc}), skipping context enrichment.", file=sys.stderr)
+        return ""
+
+    for delay in UNBLOCKED_POLL_BACKOFFS:
+        await asyncio.sleep(delay)
+        try:
+            resp = await asyncio.to_thread(requests.get, url, headers=headers, timeout=15)
+            if resp.status_code != 200:
+                continue
+            data = resp.json()
+            if data.get("state") == "complete":
+                answer = data.get("answer", "")
+                refs = data.get("references", [])
+                ref_lines = "\n".join(f"- {r['htmlUrl']}" for r in refs if r.get("htmlUrl"))
+                if ref_lines:
+                    answer += f"\n\nReferences:\n{ref_lines}"
+                return answer
+        except Exception:
+            continue
+
+    print("WARNING: Unblocked API answer did not complete in time, skipping context enrichment.", file=sys.stderr)
+    return ""
 
 
 def _resolve_branch_ref(name: str, workdir: str, head_branch: str = "") -> str:
@@ -419,6 +482,7 @@ async def _fan_out_reviewers(
     file_prefix: str,
     context_label: str,
     findings_content: str = "",
+    unblocked_context: str = "",
 ) -> list[str]:
     """Fan out review prompts to all REVIEWER_MODELS and return paths of successful reviews."""
 
@@ -430,6 +494,18 @@ Apply these as additional review criteria. Flag any match as at least Minor seve
 
 {findings_content}
 --- END KNOWN ANTI-PATTERNS ---
+
+"""
+
+    unblocked_section = ""
+    if unblocked_context:
+        unblocked_section = f"""
+--- ORGANIZATIONAL CONTEXT (via Unblocked) ---
+Apply this context when evaluating Design, Patterns, Correctness, and Documentation criteria.
+Flag deviations from documented team standards or conventions as at least Minor severity.
+
+{unblocked_context}
+--- END ORGANIZATIONAL CONTEXT ---
 
 """
 
@@ -448,7 +524,7 @@ Respond with Markdown containing exactly these four sections (do not create any 
 #### Enhancement
 
 If a section has no items, write "None" under it. Be specific and actionable.
-{findings_section}
+{findings_section}{unblocked_section}
 --- DIFF ---
 {diff}"""
         output_path = review_dir / f"{file_prefix}{filename}"
@@ -603,6 +679,11 @@ async def run_reviewers(state: ReviewState) -> dict:
             paths.append(str(output_path))
         return {"review_files": paths}
 
+    # Fetch organizational context from Unblocked (non-blocking on failure).
+    repo_slug = _repo_slug_from_remote(workdir)
+    changed_files = re.findall(r"^diff --git a/(.+?) b/", diff, re.MULTILINE)
+    unblocked_context = await fetch_unblocked_context(repo_slug, changed_files)
+
     paths = await _fan_out_reviewers(
         diff=diff,
         rule_content=rule_content,
@@ -611,6 +692,7 @@ async def run_reviewers(state: ReviewState) -> dict:
         file_prefix=f"iter{iteration}_",
         context_label=f"iteration {iteration}",
         findings_content=findings_content,
+        unblocked_context=unblocked_context,
     )
 
     if not paths:
@@ -737,6 +819,11 @@ async def run_final_validation(state: ReviewState) -> dict:
             "review_passes_completed": state["review_passes_completed"] + 1,
         }
 
+    # Fetch organizational context from Unblocked (non-blocking on failure).
+    repo_slug = _repo_slug_from_remote(workdir)
+    changed_files = re.findall(r"^diff --git a/(.+?) b/", diff, re.MULTILINE)
+    unblocked_context = await fetch_unblocked_context(repo_slug, changed_files)
+
     paths = await _fan_out_reviewers(
         diff=diff,
         rule_content=rule_content,
@@ -745,6 +832,7 @@ async def run_final_validation(state: ReviewState) -> dict:
         file_prefix=f"{prefix}_",
         context_label="final validation",
         findings_content=findings_content,
+        unblocked_context=unblocked_context,
     )
 
     if not paths:

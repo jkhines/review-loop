@@ -10,6 +10,7 @@ from review_loop import (
     DiffScope,
     ReviewState,
     build_graph,
+    fetch_unblocked_context,
     get_diff,
     has_critical_or_major_issues,
     load_code_review_rule,
@@ -34,6 +35,7 @@ from review_loop import (
     REVIEWER_MODELS,
     REVIEW_DIR_NAME,
     FINAL_VALIDATION_PREFIX,
+    UNBLOCKED_API_BASE,
 )
 
 
@@ -1781,7 +1783,8 @@ class TestFindingsInjectedIntoReviewerPrompt:
             return "#### Critical\nNone\n\n#### Major\nNone\n\n#### Minor\nNone\n\n#### Enhancement\nNone\n"
 
         with patch("review_loop.run_cursor_agent", side_effect=fake_cursor_agent), \
-             patch("review_loop.get_diff", return_value="diff --git a/foo.py\n+print('hello')"):
+             patch("review_loop.get_diff", return_value="diff --git a/foo.py\n+print('hello')"), \
+             patch("review_loop.fetch_unblocked_context", return_value=""):
             state: ReviewState = {
                 "iteration": 0,
                 "review_passes_completed": 0,
@@ -1797,3 +1800,103 @@ class TestFindingsInjectedIntoReviewerPrompt:
             }
             result = await run_reviewers(state)
             assert len(result["review_files"]) == len(REVIEWER_MODELS)
+
+
+# --- fetch_unblocked_context ---
+
+
+class TestFetchUnblockedContext:
+    @pytest.mark.asyncio
+    async def test_returns_empty_when_no_token(self):
+        with patch.dict("os.environ", {}, clear=True):
+            result = await fetch_unblocked_context("owner_repo", ["foo.py"])
+            assert result == ""
+
+    @pytest.mark.asyncio
+    async def test_returns_answer_on_success(self):
+        put_resp = MagicMock(status_code=204)
+        get_resp = MagicMock(status_code=200)
+        get_resp.json.return_value = {
+            "state": "complete",
+            "answer": "Use snake_case for all functions.",
+            "references": [{"htmlUrl": "https://confluence.example.com/standards"}],
+        }
+
+        with patch.dict("os.environ", {"UNBLOCKED_API_TOKEN": "test-token"}), \
+             patch("review_loop.requests.put", return_value=put_resp) as mock_put, \
+             patch("review_loop.requests.get", return_value=get_resp) as mock_get, \
+             patch("review_loop.asyncio.sleep", new_callable=AsyncMock):
+            result = await fetch_unblocked_context("owner_repo", ["foo.py", "bar.py"])
+
+            assert "Use snake_case for all functions." in result
+            assert "https://confluence.example.com/standards" in result
+            mock_put.assert_called_once()
+            put_call_kwargs = mock_put.call_args
+            assert "question" in put_call_kwargs.kwargs.get("json", put_call_kwargs[1].get("json", {}))
+            mock_get.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_returns_empty_on_put_failure(self):
+        put_resp = MagicMock(status_code=500)
+
+        with patch.dict("os.environ", {"UNBLOCKED_API_TOKEN": "test-token"}), \
+             patch("review_loop.requests.put", return_value=put_resp):
+            result = await fetch_unblocked_context("owner_repo", ["foo.py"])
+            assert result == ""
+
+    @pytest.mark.asyncio
+    async def test_returns_empty_on_timeout(self):
+        put_resp = MagicMock(status_code=204)
+        get_resp = MagicMock(status_code=200)
+        get_resp.json.return_value = {"state": "processing"}
+
+        with patch.dict("os.environ", {"UNBLOCKED_API_TOKEN": "test-token"}), \
+             patch("review_loop.requests.put", return_value=put_resp), \
+             patch("review_loop.requests.get", return_value=get_resp), \
+             patch("review_loop.asyncio.sleep", new_callable=AsyncMock):
+            result = await fetch_unblocked_context("owner_repo", ["foo.py"])
+            assert result == ""
+
+    @pytest.mark.asyncio
+    async def test_returns_empty_on_network_error(self):
+        with patch.dict("os.environ", {"UNBLOCKED_API_TOKEN": "test-token"}), \
+             patch("review_loop.requests.put", side_effect=Exception("Connection refused")):
+            result = await fetch_unblocked_context("owner_repo", ["foo.py"])
+            assert result == ""
+
+    @pytest.mark.asyncio
+    async def test_answer_without_references(self):
+        put_resp = MagicMock(status_code=204)
+        get_resp = MagicMock(status_code=200)
+        get_resp.json.return_value = {
+            "state": "complete",
+            "answer": "No special conventions found.",
+            "references": [],
+        }
+
+        with patch.dict("os.environ", {"UNBLOCKED_API_TOKEN": "test-token"}), \
+             patch("review_loop.requests.put", return_value=put_resp), \
+             patch("review_loop.requests.get", return_value=get_resp), \
+             patch("review_loop.asyncio.sleep", new_callable=AsyncMock):
+            result = await fetch_unblocked_context("owner_repo", ["foo.py"])
+            assert result == "No special conventions found."
+            assert "References:" not in result
+
+    @pytest.mark.asyncio
+    async def test_polls_until_complete(self):
+        put_resp = MagicMock(status_code=204)
+        processing_resp = MagicMock(status_code=200)
+        processing_resp.json.return_value = {"state": "processing"}
+        complete_resp = MagicMock(status_code=200)
+        complete_resp.json.return_value = {
+            "state": "complete",
+            "answer": "Found after polling.",
+            "references": [],
+        }
+
+        with patch.dict("os.environ", {"UNBLOCKED_API_TOKEN": "test-token"}), \
+             patch("review_loop.requests.put", return_value=put_resp), \
+             patch("review_loop.requests.get", side_effect=[processing_resp, processing_resp, complete_resp]), \
+             patch("review_loop.asyncio.sleep", new_callable=AsyncMock):
+            result = await fetch_unblocked_context("owner_repo", ["foo.py"])
+            assert result == "Found after polling."
