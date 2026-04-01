@@ -37,7 +37,7 @@ CODE_REVIEW_RULE = Path.home() / ".cursor/commands/code-review.md"
 AGENT_TIMEOUT = 1800
 CURSOR_AGENT_MAX_RETRIES = 3
 UNBLOCKED_API_BASE = "https://getunblocked.com/api/v1"
-UNBLOCKED_POLL_TIMEOUT = 300
+UNBLOCKED_POLL_TIMEOUT = 600
 UNBLOCKED_POLL_INITIAL = 1
 UNBLOCKED_POLL_MAX_INTERVAL = 30
 
@@ -173,6 +173,7 @@ async def fetch_unblocked_context(repo_slug: str, changed_files: list[str]) -> s
         print(f"WARNING: Unblocked API request failed ({exc}), skipping context enrichment.", file=sys.stderr)
         return ""
 
+    print(f"Polling Unblocked API for organizational context (timeout {UNBLOCKED_POLL_TIMEOUT}s) ...", file=sys.stderr)
     elapsed = 0.0
     delay = UNBLOCKED_POLL_INITIAL
     while elapsed < UNBLOCKED_POLL_TIMEOUT:
@@ -322,6 +323,9 @@ def get_diff(workdir: str, scope: DiffScope, branch: str = "", base_branch: str 
                 raise RuntimeError(
                     f"git add -N failed for '{f}' (exit {add_result.returncode}): {add_result.stderr.strip()}"
                 )
+
+    # Bypass external diff drivers (e.g. difftastic) to ensure standard unified diff format.
+    cmd.insert(2, "--no-ext-diff")
 
     try:
         result = subprocess.run(cmd, cwd=workdir, capture_output=True, text=True)

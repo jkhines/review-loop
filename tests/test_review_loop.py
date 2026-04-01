@@ -115,7 +115,7 @@ class TestGetDiff:
         with patch("subprocess.run", side_effect=[ls_new_result, diff_result]) as mock_run:
             result = get_diff("/tmp/repo", DiffScope.UNSTAGED)
             mock_run.assert_any_call(
-                ["git", "diff"],
+                ["git", "diff", "--no-ext-diff"],
                 cwd="/tmp/repo",
                 capture_output=True,
                 text=True,
@@ -129,7 +129,7 @@ class TestGetDiff:
         with patch("subprocess.run", side_effect=[head_check, diff_result]) as mock_run:
             result = get_diff("/tmp/repo", DiffScope.STAGED)
             mock_run.assert_any_call(
-                ["git", "diff", "--cached"],
+                ["git", "diff", "--no-ext-diff", "--cached"],
                 cwd="/tmp/repo",
                 capture_output=True,
                 text=True,
@@ -160,7 +160,7 @@ class TestGetDiff:
                 cwd="/tmp/repo", capture_output=True, text=True,
             )
             mock_run.assert_any_call(
-                ["git", "diff", "abc123", "feature"],
+                ["git", "diff", "--no-ext-diff", "abc123", "feature"],
                 cwd="/tmp/repo", capture_output=True, text=True,
             )
             assert result == "diff --git a/baz.py\n+branch line"
@@ -289,7 +289,7 @@ class TestGetDiff:
             result = get_diff("/tmp/repo", DiffScope.STAGED, iteration=1)
             assert result == "diff --git a/bar.py\n+initial staged and fixes"
             mock_run.assert_any_call(
-                ["git", "diff", empty_tree],
+                ["git", "diff", "--no-ext-diff", empty_tree],
                 cwd="/tmp/repo", capture_output=True, text=True,
             )
 
@@ -308,7 +308,7 @@ class TestGetDiff:
             result = get_diff("/tmp/repo", DiffScope.BRANCH, branch="feature", base_branch="main", iteration=2)
             assert result == "diff --git a/baz.py\n+branch line and fix"
             mock_run.assert_any_call(
-                ["git", "diff", "def456"],
+                ["git", "diff", "--no-ext-diff", "def456"],
                 cwd="/tmp/repo", capture_output=True, text=True,
             )
 
@@ -463,7 +463,7 @@ class TestGetDiff:
             assert "bucket policy fix" in result
             # Verify the diff command covers the full working tree, not restricted to original branch files.
             mock_run.assert_any_call(
-                ["git", "diff", "def456"],
+                ["git", "diff", "--no-ext-diff", "def456"],
                 cwd="/tmp/repo", capture_output=True, text=True,
             )
 
@@ -495,7 +495,7 @@ class TestGetDiff:
             assert "src/helper.py" in result
             # The diff command covers the full working tree (untracked files made visible via intent-to-add).
             mock_run.assert_any_call(
-                ["git", "diff", "def456"],
+                ["git", "diff", "--no-ext-diff", "def456"],
                 cwd="/tmp/repo", capture_output=True, text=True,
             )
 
@@ -506,7 +506,7 @@ class TestGetDiff:
         with patch("subprocess.run", side_effect=[head_check, diff_result]) as mock_run:
             result = get_diff("/tmp/repo", DiffScope.STAGED, iteration=0)
             mock_run.assert_any_call(
-                ["git", "diff", "--cached"],
+                ["git", "diff", "--no-ext-diff", "--cached"],
                 cwd="/tmp/repo",
                 capture_output=True,
                 text=True,
@@ -521,7 +521,7 @@ class TestGetDiff:
              patch("subprocess.run", side_effect=[diff_result]) as mock_run:
             result = get_diff("/tmp/repo", DiffScope.FULL)
             mock_run.assert_any_call(
-                ["git", "diff", empty_tree],
+                ["git", "diff", "--no-ext-diff", empty_tree],
                 cwd="/tmp/repo", capture_output=True, text=True,
             )
             assert result == "diff --git a/foo.py\n+entire file"
@@ -535,7 +535,7 @@ class TestGetDiff:
              patch("subprocess.run", side_effect=[ls_new_result, diff_result]) as mock_run:
             result = get_diff("/tmp/repo", DiffScope.FULL, iteration=1)
             mock_run.assert_any_call(
-                ["git", "diff", empty_tree],
+                ["git", "diff", "--no-ext-diff", empty_tree],
                 cwd="/tmp/repo", capture_output=True, text=True,
             )
             assert result == "diff --git a/foo.py\n+entire file with fixes"
