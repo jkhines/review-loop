@@ -10,6 +10,7 @@ from review_loop import (
     DiffScope,
     ReviewState,
     build_graph,
+    fetch_context,
     fetch_unblocked_context,
     get_diff,
     has_critical_or_major_issues,
@@ -1320,6 +1321,8 @@ class TestRunReviewersPartialFailure:
             "diff_scope": DiffScope.UNSTAGED,
             "branch": "",
             "base_branch": "main",
+            "skip_unblocked": False,
+            "unblocked_context": "",
         }
 
         async def mock_cursor_agent(prompt, model, workdir, read_only=False):
@@ -1350,6 +1353,8 @@ class TestRunReviewersPartialFailure:
             "diff_scope": DiffScope.UNSTAGED,
             "branch": "",
             "base_branch": "main",
+            "skip_unblocked": False,
+            "unblocked_context": "",
         }
 
         async def mock_cursor_agent(prompt, model, workdir, read_only=False):
@@ -1446,6 +1451,8 @@ class TestFinalValidation:
             "diff_scope": DiffScope.UNSTAGED,
             "branch": "",
             "base_branch": "main",
+            "skip_unblocked": False,
+            "unblocked_context": "",
         }
         fake_diff = "diff --git a/foo.py\n+new line"
         review_content = "#### Critical\nNone\n\n#### Major\nNone\n\n#### Minor\nNone\n\n#### Enhancement\nNone\n"
@@ -1487,6 +1494,8 @@ class TestFinalValidation:
             "diff_scope": DiffScope.UNSTAGED,
             "branch": "",
             "base_branch": "main",
+            "skip_unblocked": False,
+            "unblocked_context": "",
         }
         with patch("review_loop.get_diff", return_value=""), \
              patch("review_loop.load_code_review_rule", return_value=""):
@@ -1749,8 +1758,7 @@ class TestFindingsInjectedIntoReviewerPrompt:
 
         try:
             with patch("review_loop.run_cursor_agent", side_effect=fake_cursor_agent), \
-                 patch("review_loop.get_diff", return_value="diff --git a/foo.py\n+print('hello')"), \
-                 patch("review_loop.fetch_unblocked_context", return_value=""):
+                 patch("review_loop.get_diff", return_value="diff --git a/foo.py\n+print('hello')"):
                 state: ReviewState = {
                     "iteration": 0,
                     "review_passes_completed": 0,
@@ -1763,6 +1771,8 @@ class TestFindingsInjectedIntoReviewerPrompt:
                     "diff_scope": "unstaged",
                     "branch": "",
                     "base_branch": "main",
+                    "skip_unblocked": False,
+                    "unblocked_context": "",
                 }
                 await run_reviewers(state)
                 assert len(captured_prompts) == len(REVIEWER_MODELS)
@@ -1788,8 +1798,7 @@ class TestFindingsInjectedIntoReviewerPrompt:
             return "#### Critical\nNone\n\n#### Major\nNone\n\n#### Minor\nNone\n\n#### Enhancement\nNone\n"
 
         with patch("review_loop.run_cursor_agent", side_effect=fake_cursor_agent), \
-             patch("review_loop.get_diff", return_value="diff --git a/foo.py\n+print('hello')"), \
-             patch("review_loop.fetch_unblocked_context", return_value=""):
+             patch("review_loop.get_diff", return_value="diff --git a/foo.py\n+print('hello')"):
             state: ReviewState = {
                 "iteration": 0,
                 "review_passes_completed": 0,
@@ -1803,6 +1812,7 @@ class TestFindingsInjectedIntoReviewerPrompt:
                 "branch": "",
                 "base_branch": "main",
                 "skip_unblocked": False,
+                "unblocked_context": "",
             }
             result = await run_reviewers(state)
             assert len(result["review_files"]) == len(REVIEWER_MODELS)
@@ -1971,21 +1981,11 @@ class TestContextArtifact:
 # --- skip_unblocked flag ---
 
 
-class TestSkipUnblocked:
+class TestFetchContext:
     @pytest.mark.asyncio
     async def test_skip_unblocked_prevents_api_call(self, tmp_path):
-        subprocess.run(["git", "init"], cwd=str(tmp_path), capture_output=True, check=True)
-        subprocess.run(["git", "remote", "add", "origin", "git@github.com:testorg/nope.git"], cwd=str(tmp_path), capture_output=True, check=True)
-
-        review_dir = tmp_path / REVIEW_DIR_NAME
-        review_dir.mkdir()
-
-        async def fake_cursor_agent(prompt, model, workdir, read_only=False):
-            return "#### Critical\nNone\n\n#### Major\nNone\n\n#### Minor\nNone\n\n#### Enhancement\nNone\n"
-
-        with patch("review_loop.run_cursor_agent", side_effect=fake_cursor_agent), \
-             patch("review_loop.get_diff", return_value="diff --git a/foo.py\n+print('hello')"), \
-             patch("review_loop.fetch_unblocked_context") as mock_fetch:
+        """When skip_unblocked is True, fetch_context returns empty without calling the API."""
+        with patch("review_loop.fetch_unblocked_context") as mock_fetch:
             state: ReviewState = {
                 "iteration": 0,
                 "review_passes_completed": 0,
@@ -1999,6 +1999,59 @@ class TestSkipUnblocked:
                 "branch": "",
                 "base_branch": "main",
                 "skip_unblocked": True,
+                "unblocked_context": "",
             }
-            await run_reviewers(state)
+            result = await fetch_context(state)
+            assert result == {"unblocked_context": ""}
+            mock_fetch.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_fetches_context_when_enabled(self, tmp_path):
+        """When skip_unblocked is False, fetch_context calls the Unblocked API."""
+        subprocess.run(["git", "init"], cwd=str(tmp_path), capture_output=True, check=True)
+        subprocess.run(["git", "remote", "add", "origin", "git@github.com:testorg/testrepo.git"], cwd=str(tmp_path), capture_output=True, check=True)
+
+        with patch("review_loop.get_diff", return_value="diff --git a/foo.py b/foo.py\n+print('hello')"), \
+             patch("review_loop.fetch_unblocked_context", return_value="Use snake_case per team standard.") as mock_fetch:
+            state: ReviewState = {
+                "iteration": 0,
+                "review_passes_completed": 0,
+                "review_files": [],
+                "resolved_issues": [],
+                "combined_report": "",
+                "has_critical_or_major": False,
+                "ran_final_validation": False,
+                "workdir": str(tmp_path),
+                "diff_scope": "unstaged",
+                "branch": "",
+                "base_branch": "main",
+                "skip_unblocked": False,
+                "unblocked_context": "",
+            }
+            result = await fetch_context(state)
+            assert result == {"unblocked_context": "Use snake_case per team standard."}
+            mock_fetch.assert_called_once_with("testorg_testrepo", ["foo.py"])
+
+    @pytest.mark.asyncio
+    async def test_returns_empty_on_empty_diff(self, tmp_path):
+        """When the diff is empty, fetch_context returns empty without calling the API."""
+        with patch("review_loop.get_diff", return_value=""), \
+             patch("review_loop.fetch_unblocked_context") as mock_fetch:
+            state: ReviewState = {
+                "iteration": 0,
+                "review_passes_completed": 0,
+                "review_files": [],
+                "resolved_issues": [],
+                "combined_report": "",
+                "has_critical_or_major": False,
+                "ran_final_validation": False,
+                "workdir": str(tmp_path),
+                "diff_scope": "unstaged",
+                "branch": "",
+                "base_branch": "main",
+                "skip_unblocked": False,
+                "unblocked_context": "",
+            }
+            result = await fetch_context(state)
+            assert result == {"unblocked_context": ""}
             mock_fetch.assert_not_called()

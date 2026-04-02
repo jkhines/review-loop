@@ -77,6 +77,7 @@ class ReviewState(TypedDict):
     branch: str
     base_branch: str
     skip_unblocked: bool
+    unblocked_context: str
 
 
 # --- Helpers ---
@@ -668,6 +669,26 @@ Preserve all content, judgments, and details from the original report.
     }
 
 
+async def fetch_context(state: ReviewState) -> dict:
+    """Fetch Unblocked organizational context once, before the review loop begins."""
+    if state.get("skip_unblocked"):
+        return {"unblocked_context": ""}
+    workdir = state["workdir"]
+    diff = get_diff(
+        workdir=workdir,
+        scope=DiffScope(state["diff_scope"]),
+        branch=state.get("branch", ""),
+        base_branch=state.get("base_branch", "main"),
+        iteration=0,
+    )
+    if not diff:
+        return {"unblocked_context": ""}
+    repo_slug = _repo_slug_from_remote(workdir)
+    changed_files = re.findall(r"^diff --git a/(.+?) b/", diff, re.MULTILINE)
+    context = await fetch_unblocked_context(repo_slug, changed_files)
+    return {"unblocked_context": context}
+
+
 async def run_reviewers(state: ReviewState) -> dict:
     iteration = state["iteration"]
     workdir = state["workdir"]
@@ -697,14 +718,6 @@ async def run_reviewers(state: ReviewState) -> dict:
             paths.append(str(output_path))
         return {"review_files": paths}
 
-    # Fetch organizational context from Unblocked (non-blocking on failure).
-    if state.get("skip_unblocked"):
-        unblocked_context = ""
-    else:
-        repo_slug = _repo_slug_from_remote(workdir)
-        changed_files = re.findall(r"^diff --git a/(.+?) b/", diff, re.MULTILINE)
-        unblocked_context = await fetch_unblocked_context(repo_slug, changed_files)
-
     paths = await _fan_out_reviewers(
         diff=diff,
         rule_content=rule_content,
@@ -713,7 +726,7 @@ async def run_reviewers(state: ReviewState) -> dict:
         file_prefix=f"iter{iteration}_",
         context_label=f"iteration {iteration}",
         findings_content=findings_content,
-        unblocked_context=unblocked_context,
+        unblocked_context=state.get("unblocked_context", ""),
     )
 
     if not paths:
@@ -840,14 +853,6 @@ async def run_final_validation(state: ReviewState) -> dict:
             "review_passes_completed": state["review_passes_completed"] + 1,
         }
 
-    # Fetch organizational context from Unblocked (non-blocking on failure).
-    if state.get("skip_unblocked"):
-        unblocked_context = ""
-    else:
-        repo_slug = _repo_slug_from_remote(workdir)
-        changed_files = re.findall(r"^diff --git a/(.+?) b/", diff, re.MULTILINE)
-        unblocked_context = await fetch_unblocked_context(repo_slug, changed_files)
-
     paths = await _fan_out_reviewers(
         diff=diff,
         rule_content=rule_content,
@@ -856,7 +861,7 @@ async def run_final_validation(state: ReviewState) -> dict:
         file_prefix=f"{prefix}_",
         context_label="final validation",
         findings_content=findings_content,
-        unblocked_context=unblocked_context,
+        unblocked_context=state.get("unblocked_context", ""),
     )
 
     if not paths:
@@ -922,13 +927,15 @@ def should_continue(state: ReviewState) -> str:
 def build_graph() -> StateGraph:
     builder = StateGraph(ReviewState)
 
+    builder.add_node("fetch_context", fetch_context)
     builder.add_node("reviewers", run_reviewers)
     builder.add_node("combiner", run_combiner)
     builder.add_node("implementer", run_implementer)
     builder.add_node("finalize_early", finalize_early)
     builder.add_node("final_validation", run_final_validation)
 
-    builder.add_edge(START, "reviewers")
+    builder.add_edge(START, "fetch_context")
+    builder.add_edge("fetch_context", "reviewers")
     builder.add_edge("reviewers", "combiner")
     builder.add_conditional_edges(
         "combiner",
@@ -992,6 +999,7 @@ async def run_review_loop(
             "branch": branch,
             "base_branch": base_branch,
             "skip_unblocked": skip_unblocked,
+            "unblocked_context": "",
         },
         config=config,
     )
