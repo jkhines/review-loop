@@ -2069,7 +2069,7 @@ class TestFetchContext:
             }
             result = await fetch_context(state)
             assert result == {"unblocked_context": "Use snake_case per team standard."}
-            mock_fetch.assert_called_once_with("testorg_testrepo", ["foo.py"], branch="")
+            mock_fetch.assert_called_once_with("testorg/testrepo", ["foo.py"], branch="")
 
     @pytest.mark.asyncio
     async def test_returns_empty_on_empty_diff(self, tmp_path):

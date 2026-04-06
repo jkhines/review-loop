@@ -120,7 +120,7 @@ def _repo_slug_from_remote(workdir: str) -> str:
     parts = path.split("/")
     if len(parts) < 2:
         return ""
-    return f"{parts[-2]}_{parts[-1]}"
+    return f"{parts[-2]}/{parts[-1]}"
 
 
 def load_findings_for_repo(workdir: str) -> str:
@@ -128,7 +128,7 @@ def load_findings_for_repo(workdir: str) -> str:
     slug = _repo_slug_from_remote(workdir)
     if not slug:
         return ""
-    findings_file = FINDINGS_DIR / f"{slug}.md"
+    findings_file = FINDINGS_DIR / f"{slug.replace('/', '_')}.md"
     if not findings_file.exists():
         return ""
     content = findings_file.read_text().strip()
