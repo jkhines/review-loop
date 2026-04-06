@@ -137,7 +137,7 @@ def load_findings_for_repo(workdir: str) -> str:
     return content
 
 
-async def fetch_unblocked_context(repo_slug: str, changed_files: list[str]) -> str:
+async def fetch_unblocked_context(repo_slug: str, changed_files: list[str], branch: str = "") -> str:
     """Ask the Unblocked Answers API for organizational context relevant to a code review.
 
     Returns the answer text (Markdown) on success, or an empty string if the token is
@@ -150,9 +150,17 @@ async def fetch_unblocked_context(repo_slug: str, changed_files: list[str]) -> s
 
     question_id = str(uuid.uuid4())
     file_list = "\n".join(changed_files[:50])
+    branch_section = ""
+    if branch:
+        branch_section = (
+            f"\nThe current branch is `{branch}`. Look for any open pull requests for "
+            f"this branch in {repo_slug} and incorporate the PR title, description, and "
+            "any reviewer comments into your context.\n\n"
+        )
     question = (
         f"For the repository {repo_slug} and the following changed files:\n"
-        f"{file_list}\n\n"
+        f"{file_list}\n"
+        f"{branch_section}\n"
         "Surface context that a diff-based code review would miss:\n"
         "- Team standards or conventions documented in Confluence or wikis\n"
         "- Relevant past PR discussions, reviewer feedback, or decisions\n"
@@ -685,7 +693,8 @@ async def fetch_context(state: ReviewState) -> dict:
         return {"unblocked_context": ""}
     repo_slug = _repo_slug_from_remote(workdir)
     changed_files = re.findall(r"^diff --git a/(.+?) b/", diff, re.MULTILINE)
-    context = await fetch_unblocked_context(repo_slug, changed_files)
+    branch = state.get("branch", "")
+    context = await fetch_unblocked_context(repo_slug, changed_files, branch=branch)
     return {"unblocked_context": context}
 
 

@@ -1899,6 +1899,45 @@ class TestFetchUnblockedContext:
             assert "References:" not in result
 
     @pytest.mark.asyncio
+    async def test_includes_branch_in_question(self):
+        put_resp = MagicMock(status_code=204)
+        get_resp = MagicMock(status_code=200)
+        get_resp.json.return_value = {
+            "state": "complete",
+            "answer": "PR context found.",
+            "references": [],
+        }
+
+        with patch.dict("os.environ", {"UNBLOCKED_API_TOKEN": "test-token"}), \
+             patch("review_loop.requests.put", return_value=put_resp) as mock_put, \
+             patch("review_loop.requests.get", return_value=get_resp), \
+             patch("review_loop.asyncio.sleep", new_callable=AsyncMock):
+            result = await fetch_unblocked_context("owner_repo", ["foo.py"], branch="feat/ASTL-5200-ai-user-server")
+            assert result == "PR context found."
+            question = mock_put.call_args.kwargs.get("json", mock_put.call_args[1].get("json", {}))["question"]
+            assert "feat/ASTL-5200-ai-user-server" in question
+            assert "open pull requests" in question
+
+    @pytest.mark.asyncio
+    async def test_omits_branch_section_when_empty(self):
+        put_resp = MagicMock(status_code=204)
+        get_resp = MagicMock(status_code=200)
+        get_resp.json.return_value = {
+            "state": "complete",
+            "answer": "No branch context.",
+            "references": [],
+        }
+
+        with patch.dict("os.environ", {"UNBLOCKED_API_TOKEN": "test-token"}), \
+             patch("review_loop.requests.put", return_value=put_resp) as mock_put, \
+             patch("review_loop.requests.get", return_value=get_resp), \
+             patch("review_loop.asyncio.sleep", new_callable=AsyncMock):
+            result = await fetch_unblocked_context("owner_repo", ["foo.py"])
+            assert result == "No branch context."
+            question = mock_put.call_args.kwargs.get("json", mock_put.call_args[1].get("json", {}))["question"]
+            assert "open pull requests" not in question
+
+    @pytest.mark.asyncio
     async def test_polls_until_complete(self):
         put_resp = MagicMock(status_code=204)
         processing_resp = MagicMock(status_code=200)
@@ -2030,7 +2069,7 @@ class TestFetchContext:
             }
             result = await fetch_context(state)
             assert result == {"unblocked_context": "Use snake_case per team standard."}
-            mock_fetch.assert_called_once_with("testorg_testrepo", ["foo.py"])
+            mock_fetch.assert_called_once_with("testorg_testrepo", ["foo.py"], branch="")
 
     @pytest.mark.asyncio
     async def test_returns_empty_on_empty_diff(self, tmp_path):
