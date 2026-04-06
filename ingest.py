@@ -1,7 +1,7 @@
-"""Offline ingestion: fetch a reviewer's GitHub PR comments and distill into per-repo findings files.
+"""Offline ingestion: fetch GitHub PR review comments and distill into per-repo findings files.
 
 Usage:
-    ingest <github-username> [--repos owner/repo ...] [--since 2024-01-01] [--model claude-4.6-sonnet]
+    ingest <github-username> [<github-username> ...] [--repos owner/repo ...] [--since 2024-01-01] [--model claude-4.6-sonnet]
 """
 
 import argparse
@@ -10,6 +10,7 @@ import json
 import re
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -26,9 +27,9 @@ MAX_COMMENTS_PER_DISTILLATION = 300
 MAX_CHARS_PER_BATCH = 200_000
 
 DISTILLATION_PROMPT = """\
-You are a senior engineering lead. Below are code review comments left by a single highly skilled reviewer \
+You are a senior engineering lead. Below are code review comments left by one or more reviewers \
 on the repository {owner}/{repo}. Your job is to extract the distinct, recurring anti-patterns and quality \
-expectations this reviewer enforces.
+expectations these reviewers enforce.
 
 Instructions:
 1. For each distinct pattern, write one imperative-sentence rule.
@@ -73,8 +74,8 @@ def _check_repo_access(repos: list[str]) -> None:
         raise RepoAccessError("Cannot access the following repositories:\n" + "\n".join(failures))
 
 
-def fetch_review_comments(username: str, repos: list[str] | None = None, since: str | None = None) -> dict[str, list[dict]]:
-    """Fetch PR review comments by username, grouped by 'owner/repo'.
+def fetch_review_comments(usernames: list[str], repos: list[str] | None = None, since: str | None = None) -> dict[str, list[dict]]:
+    """Fetch PR review comments by one or more usernames, grouped by 'owner/repo'.
 
     Uses `gh api` with pagination. Returns {repo_slug: [comment_dicts]}.
     """
@@ -83,11 +84,15 @@ def fetch_review_comments(username: str, repos: list[str] | None = None, since: 
     if repos:
         target_repos = repos
     else:
-        # Discover repos the user has commented on via GitHub search.
-        target_repos = _discover_repos(username, since)
+        # Discover repos any of the users have commented on via GitHub search.
+        target_repos_set: set[str] = set()
+        for username in usernames:
+            target_repos_set.update(_discover_repos(username, since))
+        target_repos = sorted(target_repos_set)
 
-    for repo in target_repos:
-        comments = _fetch_repo_comments(repo, username, since)
+    with ThreadPoolExecutor() as pool:
+        results = pool.map(lambda repo: (repo, _fetch_repo_comments(repo, usernames, since)), target_repos)
+    for repo, comments in results:
         if comments:
             comments_by_repo[repo] = comments
 
@@ -128,12 +133,14 @@ def _discover_repos(username: str, since: str | None) -> list[str]:
     return sorted(repos)
 
 
-def _fetch_repo_comments(repo: str, username: str, since: str | None) -> list[dict]:
-    """Fetch all PR review comments for a specific user in a repo."""
+def _fetch_repo_comments(repo: str, usernames: list[str], since: str | None) -> list[dict]:
+    """Fetch all PR review comments for one or more users in a repo."""
     # Match both "username" and "username[bot]" so callers don't need to know the suffix.
-    match_logins = {username}
-    if not username.endswith("[bot]"):
-        match_logins.add(f"{username}[bot]")
+    match_logins: set[str] = set()
+    for username in usernames:
+        match_logins.add(username)
+        if not username.endswith("[bot]"):
+            match_logins.add(f"{username}[bot]")
     comments: list[dict] = []
     page = 1
     while True:
@@ -197,11 +204,6 @@ async def _distill_comments_async(owner: str, repo: str, comments: list[dict], m
     return await run_cursor_agent(prompt, model=model, workdir=workdir, read_only=True)
 
 
-def distill_comments(owner: str, repo: str, comments: list[dict], model: str = DEFAULT_MODEL, workdir: str = ".") -> str:
-    """Synchronous wrapper around cursor-agent distillation."""
-    return asyncio.run(_distill_comments_async(owner, repo, comments, model=model, workdir=workdir))
-
-
 def write_findings_file(owner: str, repo: str, content: str) -> Path:
     """Write distilled findings to the per-repo findings file."""
     FINDINGS_DIR.mkdir(parents=True, exist_ok=True)
@@ -219,32 +221,47 @@ generated: {datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
     return filepath
 
 
-def run_ingestion(username: str, repos: list[str] | None = None, since: str | None = None, model: str = DEFAULT_MODEL) -> None:
-    """Main ingestion pipeline: fetch, distill, write."""
+async def _run_ingestion_async(usernames: list[str], repos: list[str] | None = None, since: str | None = None, model: str = DEFAULT_MODEL) -> None:
+    """Main ingestion pipeline: fetch in parallel, distill concurrently, write."""
     if repos:
         print(f"Verifying access to {len(repos)} repository(ies) ...", flush=True)
         _check_repo_access(repos)
-    print(f"Fetching review comments by {username} ...", flush=True)
-    comments_by_repo = fetch_review_comments(username, repos=repos, since=since)
+    print(f"Fetching review comments by {', '.join(usernames)} ...", flush=True)
+    comments_by_repo = fetch_review_comments(usernames, repos=repos, since=since)
 
     if not comments_by_repo:
         print("No review comments found.", file=sys.stderr)
         return
 
     for repo_slug, comments in comments_by_repo.items():
-        owner, repo = repo_slug.split("/", 1)
         print(f"  {repo_slug}: {len(comments)} comments found", flush=True)
-        print(f"  Distilling {repo_slug} ...", flush=True)
-        distilled = distill_comments(owner, repo, comments, model=model)
+
+    print(f"Distilling {len(comments_by_repo)} repo(s) concurrently ...", flush=True)
+    tasks = []
+    repo_slugs = []
+    for repo_slug, comments in comments_by_repo.items():
+        owner, repo = repo_slug.split("/", 1)
+        tasks.append(_distill_comments_async(owner, repo, comments, model=model))
+        repo_slugs.append(repo_slug)
+
+    results = await asyncio.gather(*tasks)
+
+    for repo_slug, distilled in zip(repo_slugs, results):
+        owner, repo = repo_slug.split("/", 1)
         filepath = write_findings_file(owner, repo, distilled)
         print(f"  Wrote {filepath}", flush=True)
 
     print("Ingestion complete.", flush=True)
 
 
+def run_ingestion(usernames: list[str], repos: list[str] | None = None, since: str | None = None, model: str = DEFAULT_MODEL) -> None:
+    """Synchronous entry point for the ingestion pipeline."""
+    asyncio.run(_run_ingestion_async(usernames, repos=repos, since=since, model=model))
+
+
 def main():
-    parser = argparse.ArgumentParser(prog="ingest", description="Fetch and distill a reviewer's GitHub PR comments into per-repo findings.")
-    parser.add_argument("username", help="GitHub username of the reviewer")
+    parser = argparse.ArgumentParser(prog="ingest", description="Fetch and distill GitHub PR review comments into per-repo findings.")
+    parser.add_argument("usernames", nargs="+", help="GitHub username(s) of the reviewer(s)")
     parser.add_argument("--repos", nargs="+", metavar="OWNER/REPO", help="Limit to specific repositories (default: auto-discover)")
     parser.add_argument("--since", help="Only include comments after this date (ISO 8601, e.g. 2024-01-01)")
     parser.add_argument("--model", default=DEFAULT_MODEL, help=f"cursor-agent model for distillation (default: {DEFAULT_MODEL})")
@@ -256,7 +273,7 @@ def main():
                 parser.error(f"Repository must be in owner/repo format: {r}")
 
     try:
-        run_ingestion(args.username, repos=args.repos, since=args.since, model=args.model)
+        run_ingestion(args.usernames, repos=args.repos, since=args.since, model=args.model)
     except (RuntimeError, CursorAgentError, RepoAccessError) as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
