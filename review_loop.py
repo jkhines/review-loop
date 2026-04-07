@@ -153,9 +153,8 @@ async def fetch_unblocked_context(repo_slug: str, changed_files: list[str], bran
     branch_section = ""
     if branch:
         branch_section = (
-            f"\nThe current branch is `{branch}`. Look for any open pull requests for "
-            f"this branch in {repo_slug} and incorporate the PR title, description, and "
-            "any reviewer comments into your context.\n\n"
+            f"\nThe current branch is `{branch}`. Use this to identify any related "
+            "Jira tickets, Confluence documents, or design discussions.\n\n"
         )
     question = (
         f"For the repository {repo_slug} and the following changed files:\n"

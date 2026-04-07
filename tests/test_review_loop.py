@@ -1916,7 +1916,7 @@ class TestFetchUnblockedContext:
             assert result == "PR context found."
             question = mock_put.call_args.kwargs.get("json", mock_put.call_args[1].get("json", {}))["question"]
             assert "feat/ASTL-5200-ai-user-server" in question
-            assert "open pull requests" in question
+            assert "Jira tickets" in question
 
     @pytest.mark.asyncio
     async def test_omits_branch_section_when_empty(self):
@@ -1935,7 +1935,7 @@ class TestFetchUnblockedContext:
             result = await fetch_unblocked_context("owner_repo", ["foo.py"])
             assert result == "No branch context."
             question = mock_put.call_args.kwargs.get("json", mock_put.call_args[1].get("json", {}))["question"]
-            assert "open pull requests" not in question
+            assert "Jira tickets" not in question
 
     @pytest.mark.asyncio
     async def test_polls_until_complete(self):
