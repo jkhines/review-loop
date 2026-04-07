@@ -11,10 +11,13 @@ from ingest import (
     MAX_COMMENTS_PER_DISTILLATION,
     RepoAccessError,
     _check_repo_access,
+    _consolidate_findings_async,
     _discover_repos,
     _distill_comments_async,
     _fetch_repo_comments,
     _format_comments_for_distillation,
+    _read_existing_findings,
+    _read_findings_generated_date,
     distill_comments,
     fetch_review_comments,
     run_ingestion,
@@ -106,7 +109,7 @@ class TestFetchRepoComments:
             {"user": {"login": "other"}, "path": "b.py", "body": "looks good", "diff_hunk": "", "created_at": "", "pull_request_url": ""},
         ])
         with patch("ingest._run_gh", return_value=api_response):
-            comments = _fetch_repo_comments("acme/repo", "target", since=None)
+            comments = _fetch_repo_comments("acme/repo", ["target"], since=None)
         assert len(comments) == 1
         assert comments[0]["body"] == "fix this"
 
@@ -114,12 +117,12 @@ class TestFetchRepoComments:
         page1 = json.dumps([{"user": {"login": "u"}, "path": "f.py", "body": f"c{i}", "diff_hunk": "", "created_at": "", "pull_request_url": ""} for i in range(100)])
         page2 = json.dumps([{"user": {"login": "u"}, "path": "g.py", "body": "last", "diff_hunk": "", "created_at": "", "pull_request_url": ""}])
         with patch("ingest._run_gh", side_effect=[page1, page2]):
-            comments = _fetch_repo_comments("acme/repo", "u", since=None)
+            comments = _fetch_repo_comments("acme/repo", ["u"], since=None)
         assert len(comments) == 101
 
     def test_handles_empty_response(self):
         with patch("ingest._run_gh", return_value="[]"):
-            comments = _fetch_repo_comments("acme/repo", "user1", since=None)
+            comments = _fetch_repo_comments("acme/repo", ["user1"], since=None)
         assert comments == []
 
     def test_matches_bot_suffix(self):
@@ -129,7 +132,7 @@ class TestFetchRepoComments:
             {"user": {"login": "other"}, "path": "b.py", "body": "lgtm", "diff_hunk": "", "created_at": "", "pull_request_url": ""},
         ])
         with patch("ingest._run_gh", return_value=api_response):
-            comments = _fetch_repo_comments("acme/repo", "cursor", since=None)
+            comments = _fetch_repo_comments("acme/repo", ["cursor"], since=None)
         assert len(comments) == 1
         assert comments[0]["body"] == "issue found"
 
@@ -139,7 +142,7 @@ class TestFetchRepoComments:
             {"user": {"login": "cursor[bot]"}, "path": "a.py", "body": "issue found", "diff_hunk": "", "created_at": "", "pull_request_url": ""},
         ])
         with patch("ingest._run_gh", return_value=api_response):
-            comments = _fetch_repo_comments("acme/repo", "cursor[bot]", since=None)
+            comments = _fetch_repo_comments("acme/repo", ["cursor[bot]"], since=None)
         assert len(comments) == 1
 
 
@@ -152,7 +155,7 @@ class TestFetchReviewComments:
             {"user": {"login": "reviewer"}, "path": "x.py", "body": "issue", "diff_hunk": "", "created_at": "", "pull_request_url": ""},
         ])
         with patch("ingest._run_gh", return_value=api_response):
-            result = fetch_review_comments("reviewer", repos=["acme/app"])
+            result = fetch_review_comments(["reviewer"], repos=["acme/app"])
         assert "acme/app" in result
         assert len(result["acme/app"]) == 1
 
@@ -160,7 +163,7 @@ class TestFetchReviewComments:
         search_resp = json.dumps({"items": [{"repository_url": "https://api.github.com/repos/org/repo"}]})
         comments_resp = json.dumps([{"user": {"login": "rev"}, "path": "f.py", "body": "b", "diff_hunk": "", "created_at": "", "pull_request_url": ""}])
         with patch("ingest._run_gh", side_effect=[search_resp, comments_resp]):
-            result = fetch_review_comments("rev")
+            result = fetch_review_comments(["rev"])
         assert "org/repo" in result
 
 
@@ -226,7 +229,7 @@ class TestRunIngestion:
         with patch("ingest._run_gh", return_value=comments_resp), \
              patch("ingest.run_cursor_agent", side_effect=fake_cursor_agent), \
              patch("ingest.FINDINGS_DIR", tmp_path):
-            run_ingestion("rev", repos=["acme/app"])
+            run_ingestion(["rev"], repos=["acme/app"])
 
         output = tmp_path / "acme_app.md"
         assert output.exists()
@@ -235,7 +238,7 @@ class TestRunIngestion:
     def test_no_comments_prints_warning(self, capsys):
         with patch("ingest._check_repo_access"), \
              patch("ingest.fetch_review_comments", return_value={}):
-            run_ingestion("nobody", repos=["acme/empty"])
+            run_ingestion(["nobody"], repos=["acme/empty"])
         assert "No review comments found" in capsys.readouterr().err
 
 
@@ -272,4 +275,115 @@ class TestCheckRepoAccess:
         """run_ingestion should fail fast when repos are inaccessible."""
         with patch("ingest._run_gh", side_effect=RuntimeError("Not Found (HTTP 404)")):
             with pytest.raises(RepoAccessError):
-                run_ingestion("reviewer", repos=["acme/nope"])
+                run_ingestion(["reviewer"], repos=["acme/nope"])
+
+
+# --- _read_findings_generated_date ---
+
+
+class TestReadFindingsGeneratedDate:
+    def test_reads_date_from_frontmatter(self, tmp_path):
+        findings = tmp_path / "acme_app.md"
+        findings.write_text("---\nname: acme/app\ngenerated: 2026-03-15T10:00:00Z\n---\n\n## Rules\n")
+        with patch("ingest.FINDINGS_DIR", tmp_path):
+            result = _read_findings_generated_date("acme", "app")
+        assert result == "2026-03-15T10:00:00Z"
+
+    def test_returns_none_when_no_file(self, tmp_path):
+        with patch("ingest.FINDINGS_DIR", tmp_path):
+            result = _read_findings_generated_date("acme", "missing")
+        assert result is None
+
+    def test_returns_none_when_no_generated_field(self, tmp_path):
+        findings = tmp_path / "acme_app.md"
+        findings.write_text("---\nname: acme/app\n---\n\n## Rules\n")
+        with patch("ingest.FINDINGS_DIR", tmp_path):
+            result = _read_findings_generated_date("acme", "app")
+        assert result is None
+
+
+# --- _read_existing_findings ---
+
+
+class TestReadExistingFindings:
+    def test_reads_body_without_frontmatter(self, tmp_path):
+        findings = tmp_path / "acme_app.md"
+        findings.write_text("---\nname: acme/app\ngenerated: 2026-03-15T10:00:00Z\n---\n\n## Security\n- Rule one\n")
+        with patch("ingest.FINDINGS_DIR", tmp_path):
+            result = _read_existing_findings("acme", "app")
+        assert result == "## Security\n- Rule one"
+
+    def test_returns_empty_when_no_file(self, tmp_path):
+        with patch("ingest.FINDINGS_DIR", tmp_path):
+            result = _read_existing_findings("acme", "missing")
+        assert result == ""
+
+
+# --- _consolidate_findings_async ---
+
+
+class TestConsolidateFindings:
+    @pytest.mark.asyncio
+    async def test_calls_cursor_agent_with_both_sets(self):
+        async def fake_cursor_agent(prompt, model, workdir, read_only=False):
+            assert "EXISTING RULES" in prompt
+            assert "NEW RULES" in prompt
+            assert "Rule one" in prompt
+            assert "Rule two" in prompt
+            return "## Security\n- Rule one\n- Rule two"
+
+        with patch("ingest.run_cursor_agent", side_effect=fake_cursor_agent):
+            result = await _consolidate_findings_async("acme", "app", "Rule one", "Rule two")
+        assert "Rule one" in result
+        assert "Rule two" in result
+
+
+# --- incremental ingestion ---
+
+
+class TestIncrementalIngestion:
+    def test_incremental_uses_existing_date(self, tmp_path):
+        findings = tmp_path / "acme_app.md"
+        findings.write_text("---\nname: acme/app\ngenerated: 2026-03-01T00:00:00Z\n---\n\n## Security\n- Existing rule\n")
+
+        comments_resp = json.dumps([
+            {"user": {"login": "rev"}, "path": "app.py", "body": "new issue", "diff_hunk": "", "created_at": "", "pull_request_url": ""},
+        ])
+
+        captured_since = {}
+
+        original_fetch = fetch_review_comments.__wrapped__ if hasattr(fetch_review_comments, '__wrapped__') else None
+
+        def capture_fetch(usernames, repos=None, since=None):
+            captured_since["value"] = since
+            with patch("ingest._run_gh", return_value=comments_resp):
+                return fetch_review_comments.__wrapped__(usernames, repos=repos, since=since) if original_fetch else {"acme/app": [json.loads(comments_resp)[0]]}
+
+        async def fake_cursor_agent(prompt, model, workdir, read_only=False):
+            return "## Security\n- Consolidated rule"
+
+        with patch("ingest.FINDINGS_DIR", tmp_path), \
+             patch("ingest._check_repo_access"), \
+             patch("ingest.fetch_review_comments", side_effect=capture_fetch), \
+             patch("ingest.run_cursor_agent", side_effect=fake_cursor_agent):
+            run_ingestion(["rev"], repos=["acme/app"], incremental=True)
+
+        assert captured_since["value"] == "2026-03-01T00:00:00Z"
+
+    def test_incremental_without_existing_file_works(self, tmp_path):
+        comments_resp = json.dumps([
+            {"user": {"login": "rev"}, "path": "app.py", "body": "issue", "diff_hunk": "", "created_at": "", "pull_request_url": ""},
+        ])
+
+        async def fake_cursor_agent(prompt, model, workdir, read_only=False):
+            return "## Security\n- New rule"
+
+        with patch("ingest.FINDINGS_DIR", tmp_path), \
+             patch("ingest._check_repo_access"), \
+             patch("ingest._run_gh", return_value=comments_resp), \
+             patch("ingest.run_cursor_agent", side_effect=fake_cursor_agent):
+            run_ingestion(["rev"], repos=["acme/app"], incremental=True)
+
+        output = tmp_path / "acme_app.md"
+        assert output.exists()
+        assert "New rule" in output.read_text()
