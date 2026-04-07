@@ -16,7 +16,7 @@ from review_loop import (
     has_critical_or_major_issues,
     load_code_review_rule,
     load_findings_for_repo,
-    run_combiner,
+    run_judge,
     run_cursor_agent,
     run_implementer,
     run_reviewers,
@@ -29,7 +29,7 @@ from review_loop import (
     _get_empty_tree_sha,
     _clean_llm_scratch_files,
     BUNDLED_REVIEW_PROMPT,
-    COMBINER_MODEL,
+    JUDGE_MODEL,
     FINDINGS_DIR,
     IMPLEMENTER_MODEL,
     MAX_ITERATIONS,
@@ -79,8 +79,8 @@ class TestModelNames:
         for model, _ in REVIEWER_MODELS:
             assert model in self.VALID_MODELS, f"Reviewer model '{model}' not in known Cursor CLI model list"
 
-    def test_combiner_model_is_valid(self):
-        assert COMBINER_MODEL in self.VALID_MODELS, f"Combiner model '{COMBINER_MODEL}' not in known Cursor CLI model list"
+    def test_judge_model_is_valid(self):
+        assert JUDGE_MODEL in self.VALID_MODELS, f"Judge model '{JUDGE_MODEL}' not in known Cursor CLI model list"
 
     def test_implementer_model_is_valid(self):
         assert IMPLEMENTER_MODEL in self.VALID_MODELS, f"Implementer model '{IMPLEMENTER_MODEL}' not in known Cursor CLI model list"
@@ -843,7 +843,7 @@ class TestGraphStructure:
         graph = build_graph()
         node_names = set(graph.get_graph().nodes.keys())
         assert "reviewers" in node_names
-        assert "combiner" in node_names
+        assert "judge" in node_names
         assert "implementer" in node_names
         assert "finalize_early" in node_names
         assert "final_validation" in node_names
@@ -869,10 +869,10 @@ class TestConstants:
         assert FINAL_VALIDATION_PREFIX == "final_validation"
 
 
-# --- run_combiner validation ---
+# --- run_judge validation ---
 
 
-class TestCombinerValidation:
+class TestJudgeValidation:
     @pytest.mark.asyncio
     async def test_raises_when_no_review_files_for_iteration(self, tmp_path):
         review_dir = tmp_path / REVIEW_DIR_NAME
@@ -892,7 +892,7 @@ class TestCombinerValidation:
             "base_branch": "main",
         }
         with pytest.raises(RuntimeError, match="No review files found for iteration 0"):
-            await run_combiner(state)
+            await run_judge(state)
 
     @pytest.mark.asyncio
     async def test_raises_when_review_file_is_empty(self, tmp_path):
@@ -915,8 +915,9 @@ class TestCombinerValidation:
             "branch": "",
             "base_branch": "main",
         }
-        with pytest.raises(RuntimeError, match="Review file is empty"):
-            await run_combiner(state)
+        with patch("review_loop.get_diff", return_value="fake diff"):
+            with pytest.raises(RuntimeError, match="Review file is empty"):
+                await run_judge(state)
 
     @pytest.mark.asyncio
     async def test_raises_when_review_file_missing_on_disk(self, tmp_path):
@@ -937,17 +938,18 @@ class TestCombinerValidation:
             "branch": "",
             "base_branch": "main",
         }
-        with pytest.raises(RuntimeError, match="Review file missing on disk"):
-            await run_combiner(state)
+        with patch("review_loop.get_diff", return_value="fake diff"):
+            with pytest.raises(RuntimeError, match="Review file missing on disk"):
+                await run_judge(state)
 
 
-# --- combiner resolved issues ---
+# --- judge resolved issues ---
 
 
-class TestCombinerResolvedIssues:
+class TestJudgeResolvedIssues:
     @pytest.mark.asyncio
-    async def test_combiner_prompt_includes_resolved_issues(self, tmp_path):
-        """When resolved_issues is non-empty, the combiner prompt should include them."""
+    async def test_judge_prompt_includes_resolved_issues(self, tmp_path):
+        """When resolved_issues is non-empty, the judge prompt should include them."""
         review_dir = tmp_path / REVIEW_DIR_NAME
         review_dir.mkdir()
         files = []
@@ -979,15 +981,16 @@ class TestCombinerResolvedIssues:
                 captured_prompt = prompt
             return "#### Critical (validated)\nNone\n\n#### Major (validated)\nNone\n"
 
-        with patch("review_loop.run_cursor_agent", side_effect=mock_agent):
-            await run_combiner(state)
+        with patch("review_loop.get_diff", return_value="fake diff"), \
+             patch("review_loop.run_cursor_agent", side_effect=mock_agent):
+            await run_judge(state)
             assert captured_prompt is not None
             assert "PREVIOUSLY RESOLVED" in captured_prompt
             assert "SQL injection in auth.py:42" in captured_prompt
 
     @pytest.mark.asyncio
-    async def test_combiner_prompt_omits_resolved_when_empty(self, tmp_path):
-        """When resolved_issues is empty, the combiner prompt should not include the section."""
+    async def test_judge_prompt_omits_resolved_when_empty(self, tmp_path):
+        """When resolved_issues is empty, the judge prompt should not include the section."""
         review_dir = tmp_path / REVIEW_DIR_NAME
         review_dir.mkdir()
         files = []
@@ -1018,14 +1021,15 @@ class TestCombinerResolvedIssues:
                 captured_prompt = prompt
             return "#### Critical (validated)\nNone\n\n#### Major (validated)\nNone\n"
 
-        with patch("review_loop.run_cursor_agent", side_effect=mock_agent):
-            await run_combiner(state)
+        with patch("review_loop.get_diff", return_value="fake diff"), \
+             patch("review_loop.run_cursor_agent", side_effect=mock_agent):
+            await run_judge(state)
             assert captured_prompt is not None
             assert "PREVIOUSLY RESOLVED" not in captured_prompt
 
     @pytest.mark.asyncio
     async def test_reformatter_normalizes_nonstandard_output(self, tmp_path):
-        """The reformatter should be called after the combiner to normalize headers."""
+        """The reformatter should be called after the judge to normalize headers."""
         review_dir = tmp_path / REVIEW_DIR_NAME
         review_dir.mkdir()
         files = []
@@ -1051,13 +1055,14 @@ class TestCombinerResolvedIssues:
         async def mock_agent(prompt, model, workdir, read_only=False):
             calls.append(prompt)
             if len(calls) == 1:
-                # Combiner returns non-standard format.
+                # Judge returns non-standard format.
                 return "**1 Major validated:**\n1. Bug\n"
             # Reformatter returns normalized format.
             return "#### Critical (validated)\nNone\n\n#### Major (validated)\n- Bug\n"
 
-        with patch("review_loop.run_cursor_agent", side_effect=mock_agent):
-            result = await run_combiner(state)
+        with patch("review_loop.get_diff", return_value="fake diff"), \
+             patch("review_loop.run_cursor_agent", side_effect=mock_agent):
+            result = await run_judge(state)
             assert len(calls) == 2
             assert "Reformat" in calls[1]
             assert result["has_critical_or_major"] is True
@@ -1067,7 +1072,7 @@ class TestCombinerResolvedIssues:
 
     @pytest.mark.asyncio
     async def test_reformatter_warns_when_output_still_nonstandard(self, tmp_path):
-        """When both combiner and reformatter produce non-standard output, a warning should be emitted."""
+        """When both judge and reformatter produce non-standard output, a warning should be emitted."""
         review_dir = tmp_path / REVIEW_DIR_NAME
         review_dir.mkdir()
         files = []
@@ -1092,15 +1097,16 @@ class TestCombinerResolvedIssues:
         async def mock_agent(prompt, model, workdir, read_only=False):
             return "**1 Major validated:**\n1. Bug\n"
 
-        with patch("review_loop.run_cursor_agent", side_effect=mock_agent), \
+        with patch("review_loop.get_diff", return_value="fake diff"), \
+             patch("review_loop.run_cursor_agent", side_effect=mock_agent), \
              patch("review_loop.print") as mock_print:
-            await run_combiner(state)
+            await run_judge(state)
             warnings = [c[0][0] for c in mock_print.call_args_list if "still lacks #### headers" in str(c)]
             assert len(warnings) == 1
 
     @pytest.mark.asyncio
-    async def test_reformatter_passes_read_only_true(self, tmp_path):
-        """The reformatter fallback must call run_cursor_agent with read_only=True."""
+    async def test_judge_uses_agent_mode_reformatter_uses_read_only(self, tmp_path):
+        """The primary judge call should use agent mode (read_only=False); the reformatter fallback should remain read_only=True."""
         review_dir = tmp_path / REVIEW_DIR_NAME
         review_dir.mkdir()
         files = []
@@ -1129,15 +1135,16 @@ class TestCombinerResolvedIssues:
                 return "**1 Major validated:**\n1. Bug\n"
             return "#### Critical (validated)\nNone\n\n#### Major (validated)\n- Bug\n"
 
-        with patch("review_loop.run_cursor_agent", side_effect=mock_agent):
-            await run_combiner(state)
+        with patch("review_loop.get_diff", return_value="fake diff"), \
+             patch("review_loop.run_cursor_agent", side_effect=mock_agent):
+            await run_judge(state)
             assert len(call_kwargs) == 2
-            assert call_kwargs[0]["read_only"] is True, "Primary combiner call should be read_only"
-            assert call_kwargs[1]["read_only"] is True, "Reformat fallback call should be read_only"
+            assert call_kwargs[0]["read_only"] is False, "Primary judge call should use agent mode"
+            assert call_kwargs[1]["read_only"] is True, "Reformatter fallback should be read_only"
 
     @pytest.mark.asyncio
     async def test_reformatter_not_called_when_headers_present(self, tmp_path):
-        """When the combiner already uses correct #### headers, skip the reformatter."""
+        """When the judge already uses correct #### headers, skip the reformatter."""
         review_dir = tmp_path / REVIEW_DIR_NAME
         review_dir.mkdir()
         files = []
@@ -1165,9 +1172,49 @@ class TestCombinerResolvedIssues:
             call_count += 1
             return "#### Critical (validated)\nNone\n\n#### Major (validated)\nNone\n"
 
-        with patch("review_loop.run_cursor_agent", side_effect=mock_agent):
-            await run_combiner(state)
+        with patch("review_loop.get_diff", return_value="fake diff"), \
+             patch("review_loop.run_cursor_agent", side_effect=mock_agent):
+            await run_judge(state)
             assert call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_judge_prompt_includes_diff(self, tmp_path):
+        """The judge prompt should include the diff so it can verify factual claims against the code."""
+        review_dir = tmp_path / REVIEW_DIR_NAME
+        review_dir.mkdir()
+        files = []
+        for _, filename in REVIEWER_MODELS:
+            p = review_dir / f"iter0_{filename}"
+            p.write_text("#### Critical\nNone\n\n#### Major\nNone\n")
+            files.append(str(p))
+        state: ReviewState = {
+            "iteration": 0,
+            "review_passes_completed": 0,
+            "review_files": files,
+            "combined_report": "",
+            "has_critical_or_major": False,
+            "ran_final_validation": False,
+            "resolved_issues": [],
+            "workdir": str(tmp_path),
+            "diff_scope": DiffScope.UNSTAGED,
+            "branch": "",
+            "base_branch": "main",
+        }
+        captured_prompt = None
+
+        async def mock_agent(prompt, model, workdir, read_only=False):
+            nonlocal captured_prompt
+            if captured_prompt is None:
+                captured_prompt = prompt
+            return "#### Critical (validated)\nNone\n\n#### Major (validated)\nNone\n"
+
+        fake_diff = "diff --git a/waf.tf b/waf.tf\n+Resource = aws_cloudwatch_log_group.waf.arn"
+        with patch("review_loop.get_diff", return_value=fake_diff), \
+             patch("review_loop.run_cursor_agent", side_effect=mock_agent):
+            await run_judge(state)
+            assert captured_prompt is not None
+            assert "DIFF UNDER REVIEW" in captured_prompt
+            assert fake_diff in captured_prompt
 
 
 # --- run_review_loop ---
@@ -1463,7 +1510,7 @@ class TestFinalValidation:
         async def mock_cursor_agent(prompt, model, workdir, read_only=False):
             nonlocal call_count
             call_count += 1
-            if model == COMBINER_MODEL:
+            if model == JUDGE_MODEL:
                 return combined_content
             return review_content
 
@@ -1480,7 +1527,7 @@ class TestFinalValidation:
 
     @pytest.mark.asyncio
     async def test_final_validation_clean_diff_writes_clean_reports(self, tmp_path):
-        """When diff is empty, final_validation should write clean reports and skip combiner."""
+        """When diff is empty, final_validation should write clean reports and skip judge."""
         review_dir = tmp_path / REVIEW_DIR_NAME
         review_dir.mkdir(exist_ok=True)
         state: ReviewState = {
