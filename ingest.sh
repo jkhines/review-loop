@@ -9,6 +9,7 @@ REPOS=(
     "example-org/example-repo"
     "example-org/example-repo"
     "example-org/example-repo"
+    "example-org/example-repo"
 )
 
-python ingest.py cursor unblocked --repos "${REPOS[@]}" "$@"
+python ingest.py cursor unblocked --repos "${REPOS[@]}" --incremental "$@"

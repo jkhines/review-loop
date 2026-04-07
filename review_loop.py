@@ -512,7 +512,7 @@ async def _fan_out_reviewers(
     if findings_content:
         findings_section = f"""
 --- KNOWN ANTI-PATTERNS (from past reviews) ---
-Apply these as additional review criteria. Flag any match as at least Minor severity unless the impact warrants higher.
+These are recurring issues from past reviews of this repository. Treat them as your highest-priority checklist -- check every applicable pattern BEFORE evaluating the generic criteria. Flag any match as at least Minor severity unless the impact warrants higher.
 
 {findings_content}
 --- END KNOWN ANTI-PATTERNS ---

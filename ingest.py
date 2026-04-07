@@ -204,6 +204,69 @@ async def _distill_comments_async(owner: str, repo: str, comments: list[dict], m
     return await run_cursor_agent(prompt, model=model, workdir=workdir, read_only=True)
 
 
+def distill_comments(owner: str, repo: str, comments: list[dict], model: str = DEFAULT_MODEL, workdir: str = ".") -> str:
+    """Synchronous wrapper around _distill_comments_async."""
+    return asyncio.run(_distill_comments_async(owner, repo, comments, model=model, workdir=workdir))
+
+
+_GENERATED_RE = re.compile(r"^generated:\s*(.+)$", re.MULTILINE)
+_FRONTMATTER_RE = re.compile(r"\A---\s*\n.*?\n---\s*\n", re.DOTALL)
+
+
+def _read_findings_generated_date(owner: str, repo: str) -> str | None:
+    """Read the 'generated' timestamp from an existing findings file, or return None."""
+    slug = f"{owner}_{repo}"
+    filepath = FINDINGS_DIR / f"{slug}.md"
+    if not filepath.exists():
+        return None
+    content = filepath.read_text()
+    match = _GENERATED_RE.search(content)
+    if not match:
+        return None
+    return match.group(1).strip()
+
+
+def _read_existing_findings(owner: str, repo: str) -> str:
+    """Read the body (sans frontmatter) of an existing findings file, or return empty string."""
+    slug = f"{owner}_{repo}"
+    filepath = FINDINGS_DIR / f"{slug}.md"
+    if not filepath.exists():
+        return ""
+    content = filepath.read_text().strip()
+    return _FRONTMATTER_RE.sub("", content).strip()
+
+
+CONSOLIDATION_PROMPT = """\
+You are a senior engineering lead maintaining a repository's review rules for {owner}/{repo}. \
+You have two sets of findings: EXISTING rules from prior ingestion runs, and NEW rules just distilled \
+from recent review comments. Your job is to produce a single, consolidated set of rules.
+
+Instructions:
+1. Merge NEW rules into EXISTING, deduplicating where both describe the same underlying concern.
+2. When a NEW rule overlaps with an EXISTING rule, keep the more specific or better-evidenced version. \
+   If the NEW rule adds a distinct example, append it to the existing rule's examples.
+3. Preserve the category groupings: Security, Correctness, Performance, Observability, Design, \
+   Complexity, Readability, Patterns, Tests, Documentation, Accessibility, CI/CD. Omit empty categories.
+4. Number rules sequentially within the entire document (not per category).
+5. Omit one-off nitpicks that reflect personal style rather than correctness, security, or reliability.
+6. Output ONLY the consolidated rules. No preamble, no summary, no explanation.
+
+--- EXISTING RULES ---
+{existing}
+
+--- NEW RULES ---
+{new}
+"""
+
+
+async def _consolidate_findings_async(
+    owner: str, repo: str, existing: str, new: str, model: str = DEFAULT_MODEL, workdir: str = ".",
+) -> str:
+    """Merge new distilled findings with existing findings via an LLM consolidation pass."""
+    prompt = CONSOLIDATION_PROMPT.format(owner=owner, repo=repo, existing=existing, new=new)
+    return await run_cursor_agent(prompt, model=model, workdir=workdir, read_only=True)
+
+
 def write_findings_file(owner: str, repo: str, content: str) -> Path:
     """Write distilled findings to the per-repo findings file."""
     FINDINGS_DIR.mkdir(parents=True, exist_ok=True)
@@ -221,13 +284,43 @@ generated: {datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
     return filepath
 
 
-async def _run_ingestion_async(usernames: list[str], repos: list[str] | None = None, since: str | None = None, model: str = DEFAULT_MODEL) -> None:
-    """Main ingestion pipeline: fetch in parallel, distill concurrently, write."""
+async def _run_ingestion_async(
+    usernames: list[str],
+    repos: list[str] | None = None,
+    since: str | None = None,
+    model: str = DEFAULT_MODEL,
+    incremental: bool = False,
+) -> None:
+    """Main ingestion pipeline: fetch in parallel, distill concurrently, write.
+
+    When *incremental* is True, each repo's existing findings file is checked for a
+    ``generated`` timestamp. That timestamp is used as the ``--since`` cutoff so only
+    newer comments are fetched. After distillation, new findings are consolidated
+    with the existing ones rather than overwriting them.
+    """
     if repos:
         print(f"Verifying access to {len(repos)} repository(ies) ...", flush=True)
         _check_repo_access(repos)
-    print(f"Fetching review comments by {', '.join(usernames)} ...", flush=True)
-    comments_by_repo = fetch_review_comments(usernames, repos=repos, since=since)
+
+    # In incremental mode with explicit repos, resolve per-repo since dates.
+    per_repo_since: dict[str, str | None] = {}
+    if incremental and repos:
+        for repo_slug in repos:
+            owner, repo = repo_slug.split("/", 1)
+            existing_date = _read_findings_generated_date(owner, repo)
+            per_repo_since[repo_slug] = existing_date or since
+            if existing_date:
+                print(f"  {repo_slug}: incremental since {existing_date}", flush=True)
+
+    # Fetch comments -- in incremental mode with per-repo dates, fetch each repo individually.
+    if incremental and per_repo_since:
+        comments_by_repo: dict[str, list[dict]] = {}
+        for repo_slug, repo_since in per_repo_since.items():
+            batch = fetch_review_comments(usernames, repos=[repo_slug], since=repo_since)
+            comments_by_repo.update(batch)
+    else:
+        print(f"Fetching review comments by {', '.join(usernames)} ...", flush=True)
+        comments_by_repo = fetch_review_comments(usernames, repos=repos, since=since)
 
     if not comments_by_repo:
         print("No review comments found.", file=sys.stderr)
@@ -248,15 +341,28 @@ async def _run_ingestion_async(usernames: list[str], repos: list[str] | None = N
 
     for repo_slug, distilled in zip(repo_slugs, results):
         owner, repo = repo_slug.split("/", 1)
+
+        if incremental:
+            existing = _read_existing_findings(owner, repo)
+            if existing:
+                print(f"  {repo_slug}: consolidating with existing findings ...", flush=True)
+                distilled = await _consolidate_findings_async(owner, repo, existing, distilled, model=model)
+
         filepath = write_findings_file(owner, repo, distilled)
         print(f"  Wrote {filepath}", flush=True)
 
     print("Ingestion complete.", flush=True)
 
 
-def run_ingestion(usernames: list[str], repos: list[str] | None = None, since: str | None = None, model: str = DEFAULT_MODEL) -> None:
+def run_ingestion(
+    usernames: list[str],
+    repos: list[str] | None = None,
+    since: str | None = None,
+    model: str = DEFAULT_MODEL,
+    incremental: bool = False,
+) -> None:
     """Synchronous entry point for the ingestion pipeline."""
-    asyncio.run(_run_ingestion_async(usernames, repos=repos, since=since, model=model))
+    asyncio.run(_run_ingestion_async(usernames, repos=repos, since=since, model=model, incremental=incremental))
 
 
 def main():
@@ -265,6 +371,8 @@ def main():
     parser.add_argument("--repos", nargs="+", metavar="OWNER/REPO", help="Limit to specific repositories (default: auto-discover)")
     parser.add_argument("--since", help="Only include comments after this date (ISO 8601, e.g. 2024-01-01)")
     parser.add_argument("--model", default=DEFAULT_MODEL, help=f"cursor-agent model for distillation (default: {DEFAULT_MODEL})")
+    parser.add_argument("--incremental", action="store_true",
+                        help="Fetch only comments newer than the last ingestion and merge with existing findings")
     args = parser.parse_args()
 
     if args.repos:
@@ -273,7 +381,7 @@ def main():
                 parser.error(f"Repository must be in owner/repo format: {r}")
 
     try:
-        run_ingestion(args.usernames, repos=args.repos, since=args.since, model=args.model)
+        run_ingestion(args.usernames, repos=args.repos, since=args.since, model=args.model, incremental=args.incremental)
     except (RuntimeError, CursorAgentError, RepoAccessError) as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
