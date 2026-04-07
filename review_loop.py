@@ -1,7 +1,7 @@
 """LangGraph-based iterative code review loop using cursor-agent CLI.
 
 Fans out three concurrent reviewers (GPT 5.3 Codex, Gemini 3.1 Pro, Claude
-Sonnet 4.6), combines and validates findings with Claude Opus 4.6, then
+Sonnet 4.6), judges and validates findings with Claude Opus 4.6, then
 applies fixes with GPT 5.3 Codex.  Loops until no Critical or Major
 issues remain or MAX_ITERATIONS implementer passes are exhausted, then
 runs a final validation review pass.
@@ -46,7 +46,7 @@ REVIEWER_MODELS = [
     ("gemini-3.1-pro", "review_gemini.md"),
     ("claude-4.6-sonnet-medium-thinking", "review_claude_sonnet.md"),
 ]
-COMBINER_MODEL = "claude-4.6-opus-high"
+JUDGE_MODEL = "claude-4.6-opus-high"
 IMPLEMENTER_MODEL = "gpt-5.3-codex"
 
 
@@ -473,7 +473,7 @@ def _parse_critical_major_lines(report_text: str) -> tuple[bool, list[str]]:
             count = int(match.group(1))
             if count > 0:
                 # Cannot reliably extract individual lines from non-standard format;
-                # return the full report as context so the combiner has something to reference.
+                # return the full report as context so the judge has something to reference.
                 return True, [report_text.strip()]
 
     return False, []
@@ -567,16 +567,17 @@ If a section has no items, write "None" under it. Be specific and actionable.
     return [r for r in results if r is not None]
 
 
-async def _combine_reviews(
+async def _judge_reviews(
     review_paths: list[str],
     workdir: str,
     review_dir: Path,
     output_filename: str,
     context_label: str,
-    review_passes_completed: int,
+    diff: str = "",
+    review_passes_completed: int = 0,
     resolved_issues: list[str] | None = None,
 ) -> dict:
-    """Read review files, call the combiner model, and return state updates."""
+    """Read review files, call the judge model, and return state updates."""
     review_texts = []
     for p in (Path(s) for s in review_paths):
         if not p.exists():
@@ -600,18 +601,40 @@ async def _combine_reviews(
 {resolved_text}
 """
 
-    prompt = f"""You are a senior engineer consolidating three independent code reviews{' for a ' + context_label + ' pass' if context_label else ''}.
+    diff_section = ""
+    if diff:
+        diff_section = f"""
+--- DIFF UNDER REVIEW ---
+{diff}
+--- END DIFF ---
+
+"""
+
+    prompt = f"""You are a senior engineer acting as the JUDGE for three independent code reviews{' (' + context_label + ')' if context_label else ''}.
+
+IMPORTANT: You MUST NOT create, edit, or delete any files. You MUST NOT run shell commands that modify the
+repository. You have full access to tools for READING files and SEARCHING the web -- use them to verify claims.
 
 Your tasks:
 
 1. Identify the core purpose of the branch from the diff -- the primary resource, feature, or integration the
    branch exists to introduce. State it in one sentence at the top of your report as "**Branch intent:**".
-2. For each Critical and Major issue raised by any reviewer, judge whether it is valid, a false positive, or a duplicate.
-3. Apply the Advisory gate: if a finding's only recommended fix is to remove or replace the component that is the
+2. For each Critical and Major issue raised by any reviewer, VERIFY the factual claims before accepting them:
+   a. If a finding asserts behavior of an external system (Terraform provider, AWS API, library, framework),
+      use web search to confirm the claim against official documentation. Do not accept provider/API behavior
+      claims at face value.
+   b. If a finding references specific code (e.g., "line 42 does X"), read the actual file to confirm.
+   c. If a finding's premise is factually incorrect, dismiss it with the evidence you found.
+3. Flag single-source findings: if a Critical or Major issue was raised by only one of the three reviewers,
+   state which reviewer raised it and provide explicit justification for why you believe it is valid despite
+   the other reviewers not flagging it. A single-source finding requires stronger evidence than a consensus finding.
+4. Apply the Advisory gate: if a finding's only recommended fix is to remove or replace the component that is the
    branch's core purpose (identified in step 1), reclassify it as an Advisory item under Enhancement. A finding
    qualifies as Critical or Major only if it is actionable within the current approach -- i.e., the fix improves
    or hardens the existing implementation rather than abandoning it.
-4. Produce a single consolidated Markdown report using EXACTLY these section headers (do not rephrase or reformat them):
+5. Before finalizing, verify that your Dismissed section does not contradict your Validated section. If you dismiss
+   a finding because premise X is true, confirm that no validated finding depends on premise X being false.
+6. Produce a single consolidated Markdown report using EXACTLY these section headers (do not rephrase or reformat them):
 
 #### Critical (validated)
 
@@ -623,19 +646,19 @@ Your tasks:
 
 #### Dismissed (issues you rejected and why)
 
-5. Under Critical and Major, only include issues you have validated as real AND actionable within the branch's
+7. Under Critical and Major, only include issues you have validated as real AND actionable within the branch's
    current approach. Each issue MUST be a bulleted list item starting with "- ".
    If there are no validated issues for a section, write ONLY the word "None" on the line immediately after the
    header. Do NOT add explanations, rationale, or reclassification notes under Critical or Major -- put those
    under Dismissed instead.
-6. Do NOT use any other heading format. Every section MUST start with #### followed by the exact text shown above.
+8. Do NOT use any other heading format. Every section MUST start with #### followed by the exact text shown above.
 {resolved_section}
---- REVIEWS ---
+{diff_section}--- REVIEWS ---
 {combined_input}"""
 
-    result = await run_cursor_agent(prompt, model=COMBINER_MODEL, workdir=workdir, read_only=True)
+    result = await run_cursor_agent(prompt, model=JUDGE_MODEL, workdir=workdir, read_only=False)
 
-    # Reformat if the combiner ignored the #### header instructions.
+    # Reformat if the judge ignored the #### header instructions.
     if not re.search(r"^####\s+", result, flags=re.MULTILINE):
         reformat_prompt = f"""Reformat the code review report below into the EXACT Markdown structure shown.
 Do NOT summarize, explain, or describe what you are doing.
@@ -657,11 +680,11 @@ Preserve all content, judgments, and details from the original report.
 
 --- RAW REPORT ---
 {result}"""
-        result = await run_cursor_agent(reformat_prompt, model=COMBINER_MODEL, workdir=workdir, read_only=True)
+        result = await run_cursor_agent(reformat_prompt, model=JUDGE_MODEL, workdir=workdir, read_only=True)
 
     if not re.search(r"^####\s+", result, flags=re.MULTILINE):
         print(
-            "WARNING: Combined report still lacks #### headers after reformatting. "
+            "WARNING: Judge report still lacks #### headers after reformatting. "
             "Severity detection may be unreliable for this iteration.",
             file=sys.stderr,
         )
@@ -743,7 +766,7 @@ async def run_reviewers(state: ReviewState) -> dict:
     return {"review_files": paths}
 
 
-async def run_combiner(state: ReviewState) -> dict:
+async def run_judge(state: ReviewState) -> dict:
     iteration = state["iteration"]
     workdir = state["workdir"]
     review_dir = Path(workdir) / REVIEW_DIR_NAME
@@ -754,14 +777,23 @@ async def run_combiner(state: ReviewState) -> dict:
     if not current_iter_files:
         raise RuntimeError(f"No review files found for iteration {iteration} (prefix '{iter_prefix}')")
 
-    print(f"[iteration {iteration}] Consolidating reviews ...", flush=True)
+    print(f"[iteration {iteration}] Judging reviews ...", flush=True)
 
-    result = await _combine_reviews(
+    diff = get_diff(
+        workdir=workdir,
+        scope=DiffScope(state["diff_scope"]),
+        branch=state.get("branch", ""),
+        base_branch=state.get("base_branch", "main"),
+        iteration=iteration,
+    )
+
+    result = await _judge_reviews(
         review_paths=current_iter_files,
         workdir=workdir,
         review_dir=review_dir,
         output_filename=f"iter{iteration}_combined.md",
         context_label=f"iteration {iteration}",
+        diff=diff,
         review_passes_completed=state["review_passes_completed"],
         resolved_issues=state.get("resolved_issues", []),
     )
@@ -820,7 +852,7 @@ not abandon it. If a finding cannot be resolved without removing the core compon
 
     await run_cursor_agent(prompt, model=IMPLEMENTER_MODEL, workdir=workdir)
 
-    # Record what was fixed so the combiner can avoid re-raising resolved issues.
+    # Record what was fixed so the judge can avoid re-raising resolved issues.
     summary = _extract_resolved_summary(report, iteration)
     resolved = [summary] if summary else []
 
@@ -829,7 +861,7 @@ not abandon it. If a finding cannot be resolved without removing the core compon
 
 
 async def run_final_validation(state: ReviewState) -> dict:
-    """Final validation pass: reviewers + combiner with final_validation_ prefix."""
+    """Final validation pass: reviewers + judge with final_validation_ prefix."""
     print("[final validation] Running final validation pass ...", flush=True)
     iteration = state["iteration"]
     workdir = state["workdir"]
@@ -875,12 +907,13 @@ async def run_final_validation(state: ReviewState) -> dict:
     if not paths:
         raise RuntimeError("All reviewers failed during final validation. Cannot produce validation report.")
 
-    result = await _combine_reviews(
+    result = await _judge_reviews(
         review_paths=paths,
         workdir=workdir,
         review_dir=review_dir,
         output_filename=f"{prefix}_combined.md",
         context_label="final validation",
+        diff=diff,
         review_passes_completed=state["review_passes_completed"],
         resolved_issues=state.get("resolved_issues", []),
     )
@@ -938,16 +971,16 @@ def build_graph() -> StateGraph:
 
     builder.add_node("fetch_context", fetch_context)
     builder.add_node("reviewers", run_reviewers)
-    builder.add_node("combiner", run_combiner)
+    builder.add_node("judge", run_judge)
     builder.add_node("implementer", run_implementer)
     builder.add_node("finalize_early", finalize_early)
     builder.add_node("final_validation", run_final_validation)
 
     builder.add_edge(START, "fetch_context")
     builder.add_edge("fetch_context", "reviewers")
-    builder.add_edge("reviewers", "combiner")
+    builder.add_edge("reviewers", "judge")
     builder.add_conditional_edges(
-        "combiner",
+        "judge",
         should_implement,
         {
             "implement": "implementer",

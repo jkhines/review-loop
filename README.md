@@ -1,7 +1,7 @@
 # review-loop
 
 Automated, multi-LLM code review with iterative fix-up. Three AI reviewers
-independently examine your code changes, a combiner validates and
+independently examine your code changes, a judge validates and
 consolidates the findings, and an implementer applies fixes -- repeating
 until the code is clean or a hard cap is reached.
 
@@ -20,27 +20,28 @@ START
   |               (GPT 5.3 Codex, Gemini 3.1 Pro, Claude Sonnet 4.6)
   |               each writes .code-review/iterN_review_*.md
   v
-[combiner]        Claude Opus 4.6 validates Critical/Major issues,
+[judge]           Claude Opus 4.6 validates Critical/Major issues,
+  |               verifies factual claims via file reading and web search,
   |               dismisses false positives, writes iterN_combined.md
   |
-  |-- clean, iter < 8 -----------> [finalize_early]
+  |-- no issues, iter < 8 -------> [finalize_early]
   |                                  renames iterN files to
   |                                  final_validation_* (no new review)
   |                                         |
   |                                         v
   |                                        END
   |
-  |-- clean, iter == 8 ---------> [final_validation]
+  |-- no issues, iter == 8 ------> [final_validation]
   |                                         |
   |-- Critical/Major found --> [implementer]|
   |                                |        |
-  |                  Claude Opus 4.6 applies fixes
+  |                  GPT 5.3 Codex applies fixes
   |                  as unstaged working tree changes
   |                                |
   |                  iteration < 8 --> back to [reviewers]
   |                  iteration == 8 ------> [final_validation]
   |                                                 |
-  |                                    3 reviewers + combiner
+  |                                    3 reviewers + judge
   |                                    writes final_validation_*.md
   |                                    and final_validation_combined.md
   |                                                 |
@@ -53,7 +54,7 @@ review pass finds no Critical/Major issues before the cap is reached,
 the clean review is promoted as the final result (renamed to
 `final_validation_combined.md`) without running a separate validation
 pass. If the cap is reached with issues still open, a dedicated final
-validation review is run (three fresh reviewers + combiner). In both
+validation review is run (three fresh reviewers + judge). In both
 cases the final assessment is written to `final_validation_combined.md`.
 Each cycle produces a full set of review artifacts in `.code-review/`
 so you can trace what happened at every step.
@@ -186,7 +187,7 @@ Constants at the top of `review_loop.py`:
 | `MAX_ITERATIONS`   | `8`                                          | Number of implementer passes before final validation |
 | `AGENT_TIMEOUT`    | `1800`                                       | Seconds before killing a cursor-agent call |
 | `REVIEWER_MODELS`  | GPT 5.3 Codex, Gemini 3.1 Pro, Claude Sonnet 4.6 | Models used for concurrent review    |
-| `COMBINER_MODEL`   | `claude-4.6-opus-high`                       | Model that validates and consolidates      |
+| `JUDGE_MODEL`      | `claude-4.6-opus-high`                       | Model that validates and consolidates      |
 | `IMPLEMENTER_MODEL`| `gpt-5.3-codex`                              | Model that applies fixes                   |
 | `CODE_REVIEW_RULE` | `~/.cursor/commands/code-review.md`          | Fallback path for review command (bundled prompt preferred) |
 | `UNBLOCKED_API_BASE` | `https://api.getunblocked.com/api/v1`      | Unblocked Answers API base URL             |
