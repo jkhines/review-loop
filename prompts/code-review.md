@@ -1,5 +1,18 @@
 Review code changes provided as a diff. The diff and any supplemental context (known anti-patterns, organizational standards) are provided inline.
 
+## Severity Definitions
+
+Classify every finding into exactly one of these levels:
+
+| Severity | Definition | Examples |
+|----------|-----------|----------|
+| **Critical** | Will cause data loss, security breach, or complete service outage in production. Must be fixed before merge. | SQL injection, unvalidated redirect to attacker-controlled URL, missing authZ on a mutation endpoint, uncaught exception that crashes the process |
+| **Major** | Will cause incorrect behavior, security weakness, meaningful performance degradation, or data integrity risk. Should be fixed before merge. | Race condition in concurrent writes, missing input validation on external API boundary, N+1 query in a list endpoint, error swallowed silently hiding failures from operators |
+| **Minor** | Code quality, maintainability, or style issue that does not affect runtime correctness or security. Fix is desirable but not blocking. | Inconsistent naming, missing type annotation on a public API, duplicated constant, unclear variable name |
+| **Enhancement** | Improvement suggestion or alternative approach. Not a defect. | Suggest extracting a helper, propose a more idiomatic pattern, recommend adding a metric |
+
+When in doubt between two adjacent levels, prefer the higher severity. A finding that straddles Critical/Major should be Critical; one that straddles Major/Minor should be Major.
+
 ## Process
 
 ### 1. Understand Context
@@ -33,12 +46,11 @@ Assess against these criteria (mark N/A if not applicable to this change):
 | Observability | Metrics/tracing for key events, appropriate log levels, no sensitive data logged |
 | Accessibility | Semantic HTML, ARIA attributes, keyboard nav, i18n strings externalized |
 | CI/CD | Pipeline integrity, dependency declarations, deployment strategy |
-| Code Quality | Consistent style, no hidden dependencies, tests and docs included |
 
 If an **ORGANIZATIONAL CONTEXT** section is provided, treat it as authoritative team-specific guidance. Prefer organizational conventions over generic best practices when they conflict. Flag deviations from documented team standards as at least Minor.
 
 ### 3. Apply "What Could Break" Lens
-After evaluating each change against the criteria table, actively look for:
+After evaluating each change against the criteria table, actively look for the failure modes below. If you already reported an issue from the criteria table that covers the same root cause, do not report it again here -- this lens is a second pass to catch what the table missed, not a source of duplicates.
 - **Input boundaries**: Unvalidated or partially validated inputs, missing type guards, unhandled null/undefined
 - **Edge cases**: Empty collections, concurrent access, off-by-one, boundary values
 - **Error paths**: Swallowed exceptions, missing rollback after partial failure, cleanup that masks errors

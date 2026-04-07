@@ -38,6 +38,9 @@ Instructions:
 4. Deduplicate: if multiple comments express the same underlying concern, merge into a single rule.
 5. Omit one-off nitpicks that reflect personal style rather than correctness, security, or reliability.
 6. Group rules under the category headings below. Omit empty categories.
+7. Output ONLY the rules. Do not include any preamble, summary, meta-commentary, or explanation \
+about the rules (e.g., do not say "no changes are needed" or "these rules already exist"). \
+Your entire response must consist of category headings and rules, nothing else.
 
 Categories: Security, Correctness, Performance, Observability, Design, Complexity, Readability, \
 Patterns, Tests, Documentation, Accessibility, CI/CD

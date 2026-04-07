@@ -512,7 +512,7 @@ async def _fan_out_reviewers(
     if findings_content:
         findings_section = f"""
 --- KNOWN ANTI-PATTERNS (from past reviews) ---
-These are recurring issues from past reviews of this repository. Treat them as your highest-priority checklist -- check every applicable pattern BEFORE evaluating the generic criteria. Flag any match as at least Minor severity unless the impact warrants higher.
+These are recurring issues from past reviews of this repository. Treat them as your highest-priority checklist -- check every applicable pattern BEFORE evaluating the generic criteria. Flag any match in the Security, Correctness, or Performance categories as at least Major severity. Flag matches in all other categories as at least Minor severity. Escalate further if the impact warrants it.
 
 {findings_content}
 --- END KNOWN ANTI-PATTERNS ---
@@ -523,7 +523,7 @@ These are recurring issues from past reviews of this repository. Treat them as y
     if unblocked_context:
         unblocked_section = f"""
 --- ORGANIZATIONAL CONTEXT (via Unblocked) ---
-Apply this context when evaluating Design, Patterns, Correctness, and Documentation criteria.
+Treat this as authoritative team-specific guidance across all review criteria.
 Flag deviations from documented team standards or conventions as at least Minor severity.
 
 {unblocked_context}
@@ -593,7 +593,7 @@ async def _combine_reviews(
     if resolved_issues:
         resolved_text = "\n\n".join(resolved_issues)
         resolved_section = f"""
-5. The following issues were raised and fixed in prior iterations. Do NOT re-raise them or suggest
+7. The following issues were raised and fixed in prior iterations. Do NOT re-raise them or suggest
    reverting the fix unless the fix itself introduced a new, distinct bug. If a reviewer raises an
    issue that was already resolved, dismiss it with a reference to the prior resolution.
 
@@ -883,6 +883,7 @@ async def run_final_validation(state: ReviewState) -> dict:
         output_filename=f"{prefix}_combined.md",
         context_label="final validation",
         review_passes_completed=state["review_passes_completed"],
+        resolved_issues=state.get("resolved_issues", []),
     )
     result["ran_final_validation"] = True
     return result
