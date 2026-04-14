@@ -9,7 +9,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "pytest-asyncio>=0.25"]
+dev = ["pytest>=9.0.3", "pytest-asyncio>=0.25"]
 
 [project.scripts]
 review-loop = "review_loop:main"
