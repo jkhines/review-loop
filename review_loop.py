@@ -1,8 +1,8 @@
 """LangGraph-based iterative code review loop using cursor-agent CLI.
 
-Fans out three concurrent reviewers (GPT 5.3 Codex, Gemini 3.1 Pro, Claude
-Sonnet 4.6), judges and validates findings with Claude Opus 4.6, then
-applies fixes with GPT 5.3 Codex.  Loops until no Critical or Major
+Fans out three concurrent reviewers (GPT 5.6 Sol, Gemini 3.1 Pro, Claude
+Sonnet 5), judges and validates findings with Claude Opus 5, then
+applies fixes with GPT 5.3 Codex High.  Loops until no Critical or Major
 issues remain or MAX_ITERATIONS implementer passes are exhausted, then
 runs a final validation review pass.
 """
@@ -42,12 +42,12 @@ UNBLOCKED_POLL_INITIAL = 1
 UNBLOCKED_POLL_MAX_INTERVAL = 30
 
 REVIEWER_MODELS = [
-    ("gpt-5.3-codex", "review_gpt5_codex.md"),
+    ("gpt-5.6-sol-xhigh", "review_gpt5_codex.md"),
     ("gemini-3.1-pro", "review_gemini.md"),
-    ("claude-4.6-sonnet-medium-thinking", "review_claude_sonnet.md"),
+    ("claude-sonnet-5-thinking-high", "review_claude_sonnet.md"),
 ]
-JUDGE_MODEL = "claude-4.6-opus-high"
-IMPLEMENTER_MODEL = "gpt-5.3-codex"
+JUDGE_MODEL = "claude-opus-5-thinking-high"
+IMPLEMENTER_MODEL = "gpt-5.3-codex-high"
 
 
 # --- Types ---

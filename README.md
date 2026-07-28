@@ -17,10 +17,10 @@ START
   |
   v
 [reviewers]       3 concurrent cursor-agent calls
-  |               (GPT 5.3 Codex, Gemini 3.1 Pro, Claude Sonnet 4.6)
+  |               (GPT 5.6 Sol, Gemini 3.1 Pro, Claude Sonnet 5)
   |               each writes .code-review/iterN_review_*.md
   v
-[judge]           Claude Opus 4.6 validates Critical/Major issues,
+[judge]           Claude Opus 5 validates Critical/Major issues,
   |               verifies factual claims via file reading and web search,
   |               dismisses false positives, writes iterN_combined.md
   |
@@ -35,7 +35,7 @@ START
   |                                         |
   |-- Critical/Major found --> [implementer]|
   |                                |        |
-  |                  GPT 5.3 Codex applies fixes
+  |                  GPT 5.3 Codex High applies fixes
   |                  as unstaged working tree changes
   |                                |
   |                  iteration < 8 --> back to [reviewers]
@@ -65,8 +65,8 @@ so you can trace what happened at every step.
 - Python 3.12+
 - [Cursor CLI](https://cursor.com/docs/cli/headless) (`cursor-agent`)
   installed and authenticated
-- A Cursor subscription with access to the models used (GPT 5.3 Codex,
-  Gemini 3.1 Pro, Claude Sonnet 4.6, Claude Opus 4.6)
+- A Cursor subscription with access to the models used (GPT 5.6 Sol,
+  GPT 5.3 Codex, Gemini 3.1 Pro, Claude Sonnet 5, Claude Opus 5)
 
 ### Optional
 
@@ -152,9 +152,9 @@ All artifacts are written to `.code-review/` in the working directory:
 ```
 .code-review/
   iter0_context.md                     # Injected context (findings + Unblocked)
-  iter0_review_gpt5_codex.md           # GPT 5.3 Codex review
+  iter0_review_gpt5_codex.md           # GPT 5.6 Sol review
   iter0_review_gemini.md               # Gemini 3.1 Pro review
-  iter0_review_claude_sonnet.md        # Claude Sonnet 4.6 review
+  iter0_review_claude_sonnet.md        # Claude Sonnet 5 review
   iter0_combined.md                    # Consolidated + validated report
   iter1_context.md                     # Context for second pass
   iter1_review_gpt5_codex.md           # Second-pass reviews (if needed)
@@ -186,9 +186,9 @@ Constants at the top of `review_loop.py`:
 |--------------------|----------------------------------------------|--------------------------------------------|
 | `MAX_ITERATIONS`   | `8`                                          | Number of implementer passes before final validation |
 | `AGENT_TIMEOUT`    | `1800`                                       | Seconds before killing a cursor-agent call |
-| `REVIEWER_MODELS`  | GPT 5.3 Codex, Gemini 3.1 Pro, Claude Sonnet 4.6 | Models used for concurrent review    |
-| `JUDGE_MODEL`      | `claude-4.6-opus-high`                       | Model that validates and consolidates      |
-| `IMPLEMENTER_MODEL`| `gpt-5.3-codex`                              | Model that applies fixes                   |
+| `REVIEWER_MODELS`  | GPT 5.6 Sol, Gemini 3.1 Pro, Claude Sonnet 5 | Models used for concurrent review    |
+| `JUDGE_MODEL`      | `claude-opus-5-thinking-high`                | Model that validates and consolidates      |
+| `IMPLEMENTER_MODEL`| `gpt-5.3-codex-high`                         | Model that applies fixes                   |
 | `CODE_REVIEW_RULE` | `~/.cursor/commands/code-review.md`          | Fallback path for review command (bundled prompt preferred) |
 | `UNBLOCKED_API_BASE` | `https://api.getunblocked.com/api/v1`      | Unblocked Answers API base URL             |
 
